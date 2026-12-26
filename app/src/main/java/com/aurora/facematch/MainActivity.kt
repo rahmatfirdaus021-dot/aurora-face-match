@@ -2,6 +2,7 @@ package com.aurora.facematch
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -60,7 +61,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -82,7 +82,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
@@ -95,8 +99,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
-
-private data class FlashColorStep(val label: String, val color: Color, val darkText: Boolean)
+private data class FlashColorStep(
+    val label: String,
+    val color: Color,
+    val darkText: Boolean
+)
 
 private val FLASH_STEPS = listOf(
     FlashColorStep("Merah", Color(0xFFFF1414), false),
@@ -115,7 +122,11 @@ private fun Camera.setRgbFlashLock(locked: Boolean) {
     control.setCaptureRequestOptions(options)
 }
 
-private fun decodeScaledBitmap(context: android.content.Context, uri: Uri, maxDim: Int = 960): Bitmap {
+private fun decodeScaledBitmap(
+    context: Context,
+    uri: Uri,
+    maxDim: Int = 960
+): Bitmap {
     val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
         val src = ImageDecoder.createSource(context.contentResolver, uri)
         ImageDecoder.decodeBitmap(src) { decoder, info, _ ->
@@ -123,16 +134,22 @@ private fun decodeScaledBitmap(context: android.content.Context, uri: Uri, maxDi
             val w = info.size.width
             val h = info.size.height
             val scale = maxOf(w, h) / maxDim.toFloat()
-            if (scale > 1f) decoder.setTargetSize((w / scale).toInt(), (h / scale).toInt())
+            if (scale > 1f) {
+                decoder.setTargetSize((w / scale).toInt(), (h / scale).toInt())
+            }
         }
     } else {
         context.contentResolver.openInputStream(uri).use { BitmapFactory.decodeStream(it) }
             ?: error("Gagal membuka gambar")
     }
-    return raw.copy(Bitmap.Config.ARGB_8888, false)
+    return raw.copy(Bitmap.Config.ARGB_8888, false) ?: error("Gagal menyalin gambar")
 }
 
-private fun rotateAndMirror(src: Bitmap, rotationDeg: Int, mirrorX: Boolean): Bitmap {
+private fun rotateAndMirror(
+    src: Bitmap,
+    rotationDeg: Int,
+    mirrorX: Boolean
+): Bitmap {
     val m = Matrix().apply {
         postRotate(rotationDeg.toFloat())
         if (mirrorX) postScale(-1f, 1f)
@@ -145,7 +162,10 @@ private fun AuroraNativeStarterScreen() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
-    val brightnessGuard = remember { ScreenBrightnessGuard(context as Activity) }
+    val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
+    val brightnessGuard = remember {
+        (context as? Activity)?.let { ScreenBrightnessGuard(it) }
+    }
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -156,13 +176,17 @@ private fun AuroraNativeStarterScreen() {
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
-    ) { granted -> hasCameraPermission = granted }
-
-    LaunchedEffect(Unit) {
-        if (!hasCameraPermission) permissionLauncher.launch(Manifest.permission.CAMERA)
+    ) { granted ->
+        hasCameraPermission = granted
     }
 
-    // Status AI & Telemetri Live
+    LaunchedEffect(Unit) {
+        if (!hasCameraPermission) {
+            permissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    // State tampilan UI
     var delegateText by remember { mutableStateOf("Memuat...") }
     var aiStatus by remember { mutableStateOf("Menyiapkan model offline...") }
     var faceCount by remember { mutableIntStateOf(0) }
@@ -170,23 +194,23 @@ private fun AuroraNativeStarterScreen() {
     var rgbText by remember { mutableStateOf("0, 0, 0") }
     var similarityText by remember { mutableStateOf("--") }
     var isMatch by remember { mutableStateOf<Boolean?>(null) }
-
-    // Foto Acuan (Embedding 192-D di memori)
-    var refEmbedding by remember { mutableStateOf<FloatArray?>(null) }
     var refStatus by remember { mutableStateOf("Belum ada foto acuan") }
+    var embedderReady by remember { mutableStateOf(false) }
 
-    // Kamera & Flash RGB
+    // State kamera & Flash RGB
     var activeCamera by remember { mutableStateOf<Camera?>(null) }
     var isFlashing by remember { mutableStateOf(false) }
     var flashIdx by remember { mutableIntStateOf(0) }
     var flashLog by remember { mutableStateOf("Siap uji Flash RGB + Kunci AE/AWB") }
-    var latestRgb by remember { mutableStateOf(RgbSample(0f, 0f, 0f, 0f)) }
 
-    // Engine AI (dibuat sekali, dibersihkan otomatis saat keluar)
-    var liveBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var lastFrameTs by remember { mutableLongStateOf(0L) }
-    var lastEmbedAt by remember { mutableLongStateOf(0L) }
-    var embedder by remember { mutableStateOf<FaceEmbedder?>(null) }
+    // Referensi lintas-thread (aman dibaca/tulis dari thread kamera & MediaPipe)
+    val liveBitmapRef = remember { AtomicReference<Bitmap?>(null) }
+    val lastFrameTsRef = remember { AtomicLong(0L) }
+    val lastEmbedAtRef = remember { AtomicLong(0L) }
+    val refEmbeddingRef = remember { AtomicReference<FloatArray?>(null) }
+    val embedderRef = remember { AtomicReference<FaceEmbedder?>(null) }
+    val isFlashingRef = remember { AtomicBoolean(false) }
+    val latestRgbRef = remember { AtomicReference(RgbSample(0f, 0f, 0f, 0f)) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
     val landmarkerBundle = remember {
@@ -195,9 +219,10 @@ private fun AuroraNativeStarterScreen() {
                 context = context,
                 onResult = { result ->
                     val faces = result.faceLandmarks()
-                    faceCount = faces.size
-                    val frame = liveBitmap
-                    if (faces.size == 1 && frame != null) {
+                    val count = faces.size
+                    val frame = liveBitmapRef.get()
+
+                    if (count == 1 && frame != null) {
                         val lm = faces[0]
                         val faceW = abs(lm[454].x() - lm[234].x())
                         val boxFrac = (faceW * 0.22f).coerceIn(0.05f, 0.11f)
@@ -211,28 +236,49 @@ private fun AuroraNativeStarterScreen() {
                             rightCheekY = (lm[280].y() + lm[347].y() + lm[425].y()) / 3f,
                             boxFrac = boxFrac
                         )
-                        skinY = sample.y
-                        rgbText = "${sample.r.toInt()}, ${sample.g.toInt()}, ${sample.b.toInt()}"
-                        latestRgb = sample
+                        latestRgbRef.set(sample)
+                        val rgbFormatted = "${sample.r.toInt()}, ${sample.g.toInt()}, ${sample.b.toInt()}"
 
-                        // Uji pencocokan 1:1 tiap ~750ms jika foto acuan sudah dipilih
-                        val ref = refEmbedding
-                        val emb = embedder
+                        var nextSimText: String? = null
+                        var nextMatch: Boolean? = null
+                        val ref = refEmbeddingRef.get()
+                        val emb = embedderRef.get()
                         val now = SystemClock.uptimeMillis()
-                        if (ref != null && emb != null && !isFlashing && now - lastEmbedAt >= 750L) {
-                            lastEmbedAt = now
-                            runCatching {
+
+                        if (ref != null && emb != null && !isFlashingRef.get() && now - lastEmbedAtRef.get() >= 750L) {
+                            lastEmbedAtRef.set(now)
+                            try {
                                 val crop = FaceLandmarkerHelper.cropByLandmarks(frame, lm)
                                 val vec = emb.extractEmbedding(crop)
                                 val sim = FaceMath.cosineSimilarity(ref, vec)
                                 val pct = FaceMath.cosineToPercent(sim)
-                                similarityText = "$pct% (cos=${"%.2f".format(sim)})"
-                                isMatch = sim >= 0.60f
+                                val cosStr = String.format(Locale.US, "%.2f", sim)
+                                nextSimText = "$pct% (cos=$cosStr)"
+                                nextMatch = sim >= 0.60f
+                            } catch (_: Throwable) {
+                                // Abaikan frame gagal agar stream tetap jalan
                             }
+                        }
+                        mainExecutor.execute {
+                            faceCount = count
+                            skinY = sample.y
+                            rgbText = rgbFormatted
+                            if (nextSimText != null && nextMatch != null) {
+                                similarityText = nextSimText
+                                isMatch = nextMatch
+                            }
+                        }
+                    } else {
+                        mainExecutor.execute {
+                            faceCount = count
                         }
                     }
                 },
-                onError = { msg -> aiStatus = "Error AI: $msg" }
+                onError = { msg ->
+                    mainExecutor.execute {
+                        aiStatus = "Error AI: $msg"
+                    }
+                }
             )
         }.onFailure { err ->
             aiStatus = "Gagal muat MediaPipe: ${err.message}"
@@ -242,10 +288,13 @@ private fun AuroraNativeStarterScreen() {
     LaunchedEffect(Unit) {
         delegateText = landmarkerBundle?.delegateLabel ?: "ERR"
         runCatching {
-            withContext(Dispatchers.Default) { FaceEmbedder(context) }
-        }.onSuccess {
-            embedder = it
-            aiStatus = "MediaPipe (${delegateText}) + MobileFaceNet siap (Offline)"
+            withContext(Dispatchers.Default) {
+                FaceEmbedder(context)
+            }
+        }.onSuccess { instance ->
+            embedderRef.set(instance)
+            embedderReady = true
+            aiStatus = "MediaPipe ($delegateText) + MobileFaceNet siap (Offline)"
         }.onFailure { err ->
             aiStatus = "Gagal muat MobileFaceNet: ${err.message}"
         }
@@ -253,15 +302,15 @@ private fun AuroraNativeStarterScreen() {
 
     DisposableEffect(Unit) {
         onDispose {
-            brightnessGuard.restore()
+            isFlashingRef.set(false)
+            brightnessGuard?.restore()
             activeCamera?.setRgbFlashLock(false)
             landmarkerBundle?.landmarker?.close()
-            embedder?.close()
+            embedderRef.getAndSet(null)?.close()
             analysisExecutor.shutdown()
         }
     }
 
-    // Pemilih Foto Acuan dari Galeri (Android Photo Picker — tanpa izin storage!)
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -272,15 +321,15 @@ private fun AuroraNativeStarterScreen() {
                 runCatching {
                     val bmp = decodeScaledBitmap(context, uri)
                     val crop = FaceLandmarkerHelper.cropFaceFromPhoto(context, bmp).getOrThrow()
-                    val emb = embedder ?: error("Model MobileFaceNet belum siap.")
+                    val emb = embedderRef.get() ?: error("Model MobileFaceNet belum siap.")
                     emb.extractEmbedding(crop)
                 }
             }
             result.onSuccess { vec ->
-                refEmbedding = vec
+                refEmbeddingRef.set(vec)
                 refStatus = "Foto acuan siap! (vektor ${vec.size}-D)"
             }.onFailure { err ->
-                refEmbedding = null
+                refEmbeddingRef.set(null)
                 refStatus = "Ditolak: ${err.message}"
             }
         }
@@ -308,14 +357,17 @@ private fun AuroraNativeStarterScreen() {
             color = textPrimary
         )
         Text(
-            text = if (isFlashing) "Flash ${currentFlash?.label} • AE/AWB Terkunci • Layar 100%" else aiStatus,
+            text = if (isFlashing) {
+                "Flash ${currentFlash?.label} • AE/AWB Terkunci • Layar 100%"
+            } else {
+                aiStatus
+            },
             fontSize = 12.sp,
             color = textMuted,
             textAlign = TextAlign.Center,
             modifier = Modifier.padding(top = 4.dp, bottom = 14.dp)
         )
 
-        // Lingkaran Kamera Depan 1:1
         val ringColor = when {
             isFlashing -> Color.White
             isMatch == true -> Color(0xFF1DB954)
@@ -371,16 +423,19 @@ private fun AuroraNativeStarterScreen() {
                                         imageProxy.imageInfo.rotationDegrees,
                                         mirrorX = true
                                     )
-                                    liveBitmap = upright
+                                    liveBitmapRef.set(upright)
                                     val tsNow = SystemClock.uptimeMillis()
-                                    val ts = if (tsNow > lastFrameTs) tsNow else lastFrameTs + 1L
-                                    lastFrameTs = ts
-                                    helper.landmarker.detectAsync(BitmapImageBuilder(upright).build(), ts)
+                                    val prevTs = lastFrameTsRef.get()
+                                    val ts = if (tsNow > prevTs) tsNow else prevTs + 1L
+                                    lastFrameTsRef.set(ts)
+                                    helper.landmarker.detectAsync(
+                                        BitmapImageBuilder(upright).build(),
+                                        ts
+                                    )
                                 } finally {
                                     imageProxy.close()
                                 }
                             }
-
                             provider.unbindAll()
                             activeCamera = provider.bindToLifecycle(
                                 lifecycleOwner,
@@ -416,21 +471,29 @@ private fun AuroraNativeStarterScreen() {
             Spacer(Modifier.height(12.dp))
         }
 
-        // Kartu Telemetri Real-time
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Telemetri Native Live", fontWeight = FontWeight.Bold, fontSize = 13.sp, color = Color(0xFF1F1F1F))
+                Text(
+                    "Telemetri Native Live",
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                    color = Color(0xFF1F1F1F)
+                )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Wajah terdeteksi", fontSize = 12.sp, color = Color(0xFF666666))
                     Text("$faceCount ($delegateText)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Cahaya Kulit (Y)", fontSize = 12.sp, color = Color(0xFF666666))
-                    Text("${skinY.toInt()} • ${lightProf.label}", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        "${skinY.toInt()} • ${lightProf.label}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("RGB ROI (Dahi+Pipi)", fontSize = 12.sp, color = Color(0xFF666666))
@@ -449,12 +512,9 @@ private fun AuroraNativeStarterScreen() {
                         }
                     )
                 }
-            }
-        }
 
-        Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(12.dp))
 
-        // Kartu Foto Acuan
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
             shape = RoundedCornerShape(18.dp),
@@ -470,7 +530,7 @@ private fun AuroraNativeStarterScreen() {
                         )
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = embedder != null
+                    enabled = embedderReady
                 ) {
                     Text("Pilih Foto Acuan dari Galeri")
                 }
@@ -479,32 +539,34 @@ private fun AuroraNativeStarterScreen() {
 
         Spacer(Modifier.height(12.dp))
 
-        // Tombol Uji Utama Keunggulan Native: Lock AE/AWB + Brightness 100% + Flash RGB
         Button(
             onClick = {
                 if (isFlashing) return@Button
                 scope.launch {
                     isFlashing = true
-                    val base = latestRgb
-                    brightnessGuard.boostToMax()
+                    isFlashingRef.set(true)
+                    val base = latestRgbRef.get()
+                    brightnessGuard?.boostToMax()
                     activeCamera?.setRgbFlashLock(true)
                     delay(200)
-
-                    val deltas = mutableListOf<String>()
-                    for (i in FLASH_STEPS.indices) {
-                        flashIdx = i
-                        delay(600)
-                        val cur = latestRgb
-                        val dr = (cur.r - base.r).toInt()
-                        val dg = (cur.g - base.g).toInt()
-                        val db = (cur.b - base.b).toInt()
-                        deltas += "${FLASH_STEPS[i].label}: Δ($dr,$dg,$db)"
+                    try {
+                        val deltas = mutableListOf<String>()
+                        for (i in FLASH_STEPS.indices) {
+                            flashIdx = i
+                            delay(600)
+                            val cur = latestRgbRef.get()
+                            val dr = (cur.r - base.r).toInt()
+                            val dg = (cur.g - base.g).toInt()
+                            val db = (cur.b - base.b).toInt()
+                            deltas += "${FLASH_STEPS[i].label}: Δ($dr,$dg,$db)"
+                        }
+                        flashLog = deltas.joinToString("\n")
+                    } finally {
+                        activeCamera?.setRgbFlashLock(false)
+                        brightnessGuard?.restore()
+                        isFlashingRef.set(false)
+                        isFlashing = false
                     }
-
-                    activeCamera?.setRgbFlashLock(false)
-                    brightnessGuard.restore()
-                    isFlashing = false
-                    flashLog = deltas.joinToString("\n")
                 }
             },
             enabled = !isFlashing && activeCamera != null,
@@ -520,7 +582,9 @@ private fun AuroraNativeStarterScreen() {
             )
         }
 
-        Spacer(Modifier.height(10.dp))Card(
+        Spacer(Modifier.height(10.dp))
+
+        Card(
             colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
             shape = RoundedCornerShape(16.dp),
             modifier = Modifier.fillMaxWidth()
@@ -535,4 +599,4 @@ private fun AuroraNativeStarterScreen() {
 
         Spacer(Modifier.size(20.dp))
     }
-}
+        }
