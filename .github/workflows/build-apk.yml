@@ -40,7 +40,7 @@ jobs:
           cache-provider: basic
           validate-wrappers: false
 
-      - name: 5b. Cek & Auto-Fix MainActivity.kt (baris format)
+      - name: 5b. Cek & Auto-Fix Blok Baris 238 MainActivity.kt
         run: |
           echo "=== BRANCH & COMMIT ==="
           git rev-parse --abbrev-ref HEAD
@@ -60,43 +60,31 @@ jobs:
                   .replace("\u2019", "'")
           )
 
-          for idx, ln in enumerate(text.splitlines(), 1):
-              if "format" in ln:
-                  print(f"[FOUND format] baris {idx}: {ln}")
-
-          rep = [
-              "val cosCenti = kotlin.math.round(sim * 100f).toInt()",
-              'val cosSign = if (cosCenti < 0) "-" else ""',
-              "val cosAbs = kotlin.math.abs(cosCenti)",
-              'val cosText = cosSign + (cosAbs / 100) + "." + (cosAbs % 100).toString().padStart(2, \'0\')',
-              'similarityText = pct.toString() + "% (cos=" + cosText + ")"',
-          ]
-
+          # Ganti bersih dari setelah 'val pct = ...' sampai tepat sebelum 'onError ='
           pat = re.compile(
-              r"(?m)^([ \t]*)similarityText\s*=[\s\S]{0,200}?format\s*\([^)]*\)[^\n]*\n(?=[ \t]*isMatch\s*=)"
+              r"(val\s+pct\s*=\s*FaceMath\.cosineToPercent\s*\(\s*sim\s*\))([\s\S]{1,600}?)(onError\s*=)"
           )
-          new_text, count = pat.subn(
-              lambda m: "\n".join(m.group(1) + r for r in rep) + "\n",
-              text,
-              count=1,
-          )
-
-          if count == 0:
-              out = []
-              for ln in text.splitlines():
-                  if "format" in ln and ("similarityText" in ln or "cos" in ln or "sim" in ln):
-                      ind = ln[:len(ln) - len(ln.lstrip())]
-                      out.extend(ind + r for r in rep)
-                      count += 1
-                  else:
-                      out.append(ln)
-              new_text = "\n".join(out) + "\n"
-
-          if count > 0:
+          m = pat.search(text)
+          if m:
+              replacement = (
+                  "\n"
+                  "                                val cosCenti = kotlin.math.round(sim * 100f).toInt()\n"
+                  '                                val cosSign = if (cosCenti < 0) "-" else ""\n'
+                  "                                val cosAbs = kotlin.math.abs(cosCenti)\n"
+                  '                                val cosText = cosSign + (cosAbs / 100) + "." + (cosAbs % 100).toString().padStart(2, \'0\')\n'
+                  '                                similarityText = pct.toString() + "% (cos=" + cosText + ")"\n'
+                  "                                isMatch = sim >= 0.60f\n"
+                  "                            }\n"
+                  "                        }\n"
+                  "                    }\n"
+                  "                },\n"
+                  "                "
+              )
+              new_text = text[:m.end(1)] + replacement + text[m.start(3):]
               p.write_text(new_text, encoding="utf-8")
-              print(f">>> AUTO-FIX BERHASIL ({count} bagian diperbaiki)")
+              print(">>> AUTO-FIX BERHASIL (blok cosineToPercent -> onError diganti bersih)")
           else:
-              print(">>> AUTO-FIX TIDAK MENEMUKAN POLA")
+              print(">>> POLA TIDAK DITEMUKAN (kirim screenshot isi SEBELUM FIX di atas)")
           PY
           echo "=== SESUDAH FIX (baris 225-255) ==="
           nl -ba app/src/main/java/com/aurora/facematch/MainActivity.kt | sed -n '225,255p'
