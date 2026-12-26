@@ -114,7 +114,7 @@ private val FLASH_STEPS = listOf(
 )
 
 private fun formatCosine(value: Float): String {
-    if (!value.isFinite()) return "0.00"
+    if (value.isNaN() || value.isInfinite()) return "0.00"
     val scaled = round(value * 100f).toInt()
     val sign = if (scaled < 0) "-" else ""
     val absVal = abs(scaled)
@@ -326,7 +326,6 @@ private fun AuroraNativeStarterScreen() {
             analysisExecutor.shutdown()
         }
     }
-
     val galleryLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -531,6 +530,7 @@ private fun AuroraNativeStarterScreen() {
                 }
             }
         }
+
         Spacer(Modifier.height(12.dp))
 
         Card(
