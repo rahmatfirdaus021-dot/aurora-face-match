@@ -40,6 +40,67 @@ jobs:
           cache-provider: basic
           validate-wrappers: false
 
+      - name: 5b. Cek & Auto-Fix MainActivity.kt (baris format)
+        run: |
+          echo "=== BRANCH & COMMIT ==="
+          git rev-parse --abbrev-ref HEAD
+          git log -1 --oneline
+          echo "=== SEBELUM FIX (baris 225-250) ==="
+          nl -ba app/src/main/java/com/aurora/facematch/MainActivity.kt | sed -n '225,250p'
+          python3 - << 'PY'
+          from pathlib import Path
+          import re
+
+          p = Path("app/src/main/java/com/aurora/facematch/MainActivity.kt")
+          text = p.read_text(encoding="utf-8")
+          text = (
+              text.replace("\u201c", '"')
+                  .replace("\u201d", '"')
+                  .replace("\u2018", "'")
+                  .replace("\u2019", "'")
+          )
+
+          for idx, ln in enumerate(text.splitlines(), 1):
+              if "format" in ln:
+                  print(f"[FOUND format] baris {idx}: {ln}")
+
+          rep = [
+              "val cosCenti = kotlin.math.round(sim * 100f).toInt()",
+              'val cosSign = if (cosCenti < 0) "-" else ""',
+              "val cosAbs = kotlin.math.abs(cosCenti)",
+              'val cosText = cosSign + (cosAbs / 100) + "." + (cosAbs % 100).toString().padStart(2, \'0\')',
+              'similarityText = pct.toString() + "% (cos=" + cosText + ")"',
+          ]
+
+          pat = re.compile(
+              r"(?m)^([ \t]*)similarityText\s*=[\s\S]{0,200}?format\s*\([^)]*\)[^\n]*\n(?=[ \t]*isMatch\s*=)"
+          )
+          new_text, count = pat.subn(
+              lambda m: "\n".join(m.group(1) + r for r in rep) + "\n",
+              text,
+              count=1,
+          )
+
+          if count == 0:
+              out = []
+              for ln in text.splitlines():
+                  if "format" in ln and ("similarityText" in ln or "cos" in ln or "sim" in ln):
+                      ind = ln[:len(ln) - len(ln.lstrip())]
+                      out.extend(ind + r for r in rep)
+                      count += 1
+                  else:
+                      out.append(ln)
+              new_text = "\n".join(out) + "\n"
+
+          if count > 0:
+              p.write_text(new_text, encoding="utf-8")
+              print(f">>> AUTO-FIX BERHASIL ({count} bagian diperbaiki)")
+          else:
+              print(">>> AUTO-FIX TIDAK MENEMUKAN POLA")
+          PY
+          echo "=== SESUDAH FIX (baris 225-255) ==="
+          nl -ba app/src/main/java/com/aurora/facematch/MainActivity.kt | sed -n '225,255p'
+
       - name: 6. Compile menjadi APK Debug
         run: gradle assembleDebug --no-daemon
 
@@ -49,4 +110,3 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           archive: false
           if-no-files-found: error
-          
