@@ -82,12 +82,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
+import kotlin.math.round
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 }
+
 private data class FlashColorStep(
     val label: String,
     val color: Color,
@@ -111,6 +112,16 @@ private val FLASH_STEPS = listOf(
     FlashColorStep("Hijau", Color(0xFF16D938), true),
     FlashColorStep("Biru", Color(0xFF1C3DFF), false)
 )
+
+private fun formatCosine(value: Float): String {
+    if (!value.isFinite()) return "0.00"
+    val scaled = round(value * 100f).toInt()
+    val sign = if (scaled < 0) "-" else ""
+    val absVal = abs(scaled)
+    val whole = absVal / 100
+    val frac = (absVal % 100).toString().padStart(2, '0')
+    return "$sign$whole.$frac"
+}
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 private fun Camera.setRgbFlashLock(locked: Boolean) {
@@ -139,8 +150,9 @@ private fun decodeScaledBitmap(
             }
         }
     } else {
-        context.contentResolver.openInputStream(uri).use { BitmapFactory.decodeStream(it) }
-            ?: error("Gagal membuka gambar")
+        context.contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it)
+        } ?: error("Gagal membuka gambar")
     }
     return raw.copy(Bitmap.Config.ARGB_8888, false) ?: error("Gagal menyalin gambar")
 }
@@ -203,7 +215,7 @@ private fun AuroraNativeStarterScreen() {
     var flashIdx by remember { mutableIntStateOf(0) }
     var flashLog by remember { mutableStateOf("Siap uji Flash RGB + Kunci AE/AWB") }
 
-    // Referensi lintas-thread (aman dibaca/tulis dari thread kamera & MediaPipe)
+    // Referensi lintas-thread
     val liveBitmapRef = remember { AtomicReference<Bitmap?>(null) }
     val lastFrameTsRef = remember { AtomicLong(0L) }
     val lastEmbedAtRef = remember { AtomicLong(0L) }
@@ -252,20 +264,24 @@ private fun AuroraNativeStarterScreen() {
                                 val vec = emb.extractEmbedding(crop)
                                 val sim = FaceMath.cosineSimilarity(ref, vec)
                                 val pct = FaceMath.cosineToPercent(sim)
-                                val cosStr = String.format(Locale.US, "%.2f", sim)
+                                val cosStr = formatCosine(sim)
                                 nextSimText = "$pct% (cos=$cosStr)"
                                 nextMatch = sim >= 0.60f
                             } catch (_: Throwable) {
                                 // Abaikan frame gagal agar stream tetap jalan
                             }
                         }
+
+                        val simSnapshot = nextSimText
+                        val matchSnapshot = nextMatch
+
                         mainExecutor.execute {
                             faceCount = count
                             skinY = sample.y
                             rgbText = rgbFormatted
-                            if (nextSimText != null && nextMatch != null) {
-                                similarityText = nextSimText
-                                isMatch = nextMatch
+                            if (simSnapshot != null && matchSnapshot != null) {
+                                similarityText = simSnapshot
+                                isMatch = matchSnapshot
                             }
                         }
                     } else {
@@ -436,6 +452,7 @@ private fun AuroraNativeStarterScreen() {
                                     imageProxy.close()
                                 }
                             }
+
                             provider.unbindAll()
                             activeCamera = provider.bindToLifecycle(
                                 lifecycleOwner,
@@ -512,8 +529,10 @@ private fun AuroraNativeStarterScreen() {
                         }
                     )
                 }
+            }
+        }
 
-                Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(12.dp))
 
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
@@ -599,4 +618,5 @@ private fun AuroraNativeStarterScreen() {
 
         Spacer(Modifier.size(20.dp))
     }
-        }
+}
+  
