@@ -265,7 +265,7 @@ private fun AuroraNativeStarterScreen() {
                                 val sim = FaceMath.cosineSimilarity(ref, vec)
                                 val pct = FaceMath.cosineToPercent(sim)
                                 val cosStr = formatCosine(sim)
-                                nextSimText = "$pct% (cos=$cosStr)"
+                                nextSimText = pct.toString() + "% (cos=" + cosStr + ")"
                                 nextMatch = sim >= 0.60f
                             } catch (_: Throwable) {
                                 // Abaikan frame gagal agar stream tetap jalan
