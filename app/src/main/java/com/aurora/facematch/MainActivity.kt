@@ -120,7 +120,7 @@ private fun formatCosine(value: Float): String {
     val absVal = abs(scaled)
     val whole = absVal / 100
     val frac = (absVal % 100).toString().padStart(2, '0')
-    return "$sign$whole.$frac"
+    return sign + whole + "." + frac
 }
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
@@ -249,7 +249,7 @@ private fun AuroraNativeStarterScreen() {
                             boxFrac = boxFrac
                         )
                         latestRgbRef.set(sample)
-                        val rgbFormatted = "${sample.r.toInt()}, ${sample.g.toInt()}, ${sample.b.toInt()}"
+                        val rgbFormatted = sample.r.toInt().toString() + ", " + sample.g.toInt() + ", " + sample.b.toInt()
 
                         var nextSimText: String? = null
                         var nextMatch: Boolean? = null
@@ -292,12 +292,12 @@ private fun AuroraNativeStarterScreen() {
                 },
                 onError = { msg ->
                     mainExecutor.execute {
-                        aiStatus = "Error AI: $msg"
+                        aiStatus = "Error AI: " + msg
                     }
                 }
             )
         }.onFailure { err ->
-            aiStatus = "Gagal muat MediaPipe: ${err.message}"
+            aiStatus = "Gagal muat MediaPipe: " + err.message
         }.getOrNull()
     }
 
@@ -310,9 +310,9 @@ private fun AuroraNativeStarterScreen() {
         }.onSuccess { instance ->
             embedderRef.set(instance)
             embedderReady = true
-            aiStatus = "MediaPipe ($delegateText) + MobileFaceNet siap (Offline)"
+            aiStatus = "MediaPipe (" + delegateText + ") + MobileFaceNet siap (Offline)"
         }.onFailure { err ->
-            aiStatus = "Gagal muat MobileFaceNet: ${err.message}"
+            aiStatus = "Gagal muat MobileFaceNet: " + err.message
         }
     }
 
@@ -343,10 +343,10 @@ private fun AuroraNativeStarterScreen() {
             }
             result.onSuccess { vec ->
                 refEmbeddingRef.set(vec)
-                refStatus = "Foto acuan siap! (vektor ${vec.size}-D)"
+                refStatus = "Foto acuan siap! (vektor " + vec.size + "-D)"
             }.onFailure { err ->
                 refEmbeddingRef.set(null)
-                refStatus = "Ditolak: ${err.message}"
+                refStatus = "Ditolak: " + err.message
             }
         }
     }
@@ -374,7 +374,7 @@ private fun AuroraNativeStarterScreen() {
         )
         Text(
             text = if (isFlashing) {
-                "Flash ${currentFlash?.label} • AE/AWB Terkunci • Layar 100%"
+                "Flash " + (currentFlash?.label ?: "") + " • AE/AWB Terkunci • Layar 100%"
             } else {
                 aiStatus
             },
@@ -502,12 +502,12 @@ private fun AuroraNativeStarterScreen() {
                 )
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Wajah terdeteksi", fontSize = 12.sp, color = Color(0xFF666666))
-                    Text("$faceCount ($delegateText)", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(faceCount.toString() + " (" + delegateText + ")", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                     Text("Cahaya Kulit (Y)", fontSize = 12.sp, color = Color(0xFF666666))
                     Text(
-                        "${skinY.toInt()} • ${lightProf.label}",
+                        skinY.toInt().toString() + " • " + lightProf.label,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.Bold
                     )
@@ -577,7 +577,7 @@ private fun AuroraNativeStarterScreen() {
                             val dr = (cur.r - base.r).toInt()
                             val dg = (cur.g - base.g).toInt()
                             val db = (cur.b - base.b).toInt()
-                            deltas += "${FLASH_STEPS[i].label}: Δ($dr,$dg,$db)"
+                            deltas += FLASH_STEPS[i].label + ": Δ(" + dr + "," + dg + "," + db + ")"
                         }
                         flashLog = deltas.joinToString("\n")
                     } finally {
@@ -619,4 +619,3 @@ private fun AuroraNativeStarterScreen() {
         Spacer(Modifier.size(20.dp))
     }
 }
-  
