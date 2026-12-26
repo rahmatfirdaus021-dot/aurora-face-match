@@ -265,7 +265,11 @@ private fun AuroraNativeStarterScreen() {
                                 val sim = FaceMath.cosineSimilarity(ref, vec)
                                 val pct = FaceMath.cosineToPercent(sim)
                                 val cosStr = formatCosine(sim)
-                                nextSimText = pct.toString() + "% (cos=" + cosStr + ")"
+                                val cosCenti = kotlin.math.round(sim * 100f).toInt()
+val cosSign = if (cosCenti < 0) "-" else ""
+val cosAbs = kotlin.math.abs(cosCenti)
+similarityText = pct.toString() + "% (cos=" + cosSign + (cosAbs / 100) + "." + (cosAbs % 100).toString().padStart(2, '0') + ")"
+                                
                                 nextMatch = sim >= 0.60f
                             } catch (_: Throwable) {
                                 // Abaikan frame gagal agar stream tetap jalan
