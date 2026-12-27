@@ -52,6 +52,6 @@ dependencies {
     // MediaPipe Face Landmarker (Offline)
     implementation("com.google.mediapipe:tasks-vision:1.2.2")
 
-    // Google AI Edge LiteRT 2.4.1 (Bundled Runtime - aman untuk AGP 9)
-    implementation("com.google.ai.edge.litert:litert:2.4.1")
+    // Google AI Edge LiteRT 2.1.5 (single AAR - bebas konflik namespace litert-api & kompatibel dengan Kotlin 2.2 AGP 9.0.1)
+    implementation("com.google.ai.edge.litert:litert:2.1.5")
 }
