@@ -40,54 +40,37 @@ jobs:
           cache-provider: basic
           validate-wrappers: false
 
-      - name: 5b. Cek & Auto-Fix Blok Baris 238 MainActivity.kt
+      - name: 5b. Cek & perbaiki otomatis baris 238 MainActivity
         run: |
-          echo "=== BRANCH & COMMIT ==="
-          git rev-parse --abbrev-ref HEAD
-          git log -1 --oneline
-          echo "=== SEBELUM FIX (baris 225-250) ==="
-          nl -ba app/src/main/java/com/aurora/facematch/MainActivity.kt | sed -n '225,250p'
-          python3 - << 'PY'
+          python3 - <<'PY'
           from pathlib import Path
-          import re
-
           p = Path("app/src/main/java/com/aurora/facematch/MainActivity.kt")
-          text = p.read_text(encoding="utf-8")
-          text = (
-              text.replace("\u201c", '"')
-                  .replace("\u201d", '"')
-                  .replace("\u2018", "'")
-                  .replace("\u2019", "'")
-          )
-
-          # Ganti bersih dari setelah 'val pct = ...' sampai tepat sebelum 'onError ='
-          pat = re.compile(
-              r"(val\s+pct\s*=\s*FaceMath\.cosineToPercent\s*\(\s*sim\s*\))([\s\S]{1,600}?)(onError\s*=)"
-          )
-          m = pat.search(text)
-          if m:
-              replacement = (
-                  "\n"
-                  "                                val cosCenti = kotlin.math.round(sim * 100f).toInt()\n"
-                  '                                val cosSign = if (cosCenti < 0) "-" else ""\n'
-                  "                                val cosAbs = kotlin.math.abs(cosCenti)\n"
-                  '                                val cosText = cosSign + (cosAbs / 100) + "." + (cosAbs % 100).toString().padStart(2, \'0\')\n'
-                  '                                similarityText = pct.toString() + "% (cos=" + cosText + ")"\n'
-                  "                                isMatch = sim >= 0.60f\n"
-                  "                            }\n"
-                  "                        }\n"
-                  "                    }\n"
-                  "                },\n"
-                  "                "
-              )
-              new_text = text[:m.end(1)] + replacement + text[m.start(3):]
-              p.write_text(new_text, encoding="utf-8")
-              print(">>> AUTO-FIX BERHASIL (blok cosineToPercent -> onError diganti bersih)")
+          lines = p.read_text(encoding="utf-8").replace("\r\n", "\n").splitlines(True)
+          print("=== ISI SEBELUM (baris 225-248) ===")
+          for i in range(224, min(248, len(lines))):
+              print(f"{i+1}: {lines[i]}", end="")
+          pad_expr = ".toString().padStart(2, '0')"
+          new_lines = []
+          replaced = False
+          for line in lines:
+              if "similarityText" in line and ".format" in line:
+                  indent = line[:len(line) - len(line.lstrip())]
+                  new_lines.append(indent + "val cosCenti = kotlin.math.round(sim * 100f).toInt()\n")
+                  new_lines.append(indent + 'val cosSign = if (cosCenti < 0) "-" else ""\n')
+                  new_lines.append(indent + "val cosAbs = kotlin.math.abs(cosCenti)\n")
+                  new_lines.append(indent + 'similarityText = pct.toString() + "% (cos=" + cosSign + (cosAbs / 100) + "." + (cosAbs % 100)' + pad_expr + ' + ")"\n')
+                  replaced = True
+              else:
+                  new_lines.append(line)
+          if replaced:
+              p.write_text("".join(new_lines), encoding="utf-8")
+              print("\n=== AUTO-PATCH SELESAI ===")
           else:
-              print(">>> POLA TIDAK DITEMUKAN (kirim screenshot isi SEBELUM FIX di atas)")
+              print("\n=== POLA TIDAK DITEMUKAN ===")
+              for i, line in enumerate(lines):
+                  if "format" in line:
+                      print(f"Baris {i+1}: {line}", end="")
           PY
-          echo "=== SESUDAH FIX (baris 225-255) ==="
-          nl -ba app/src/main/java/com/aurora/facematch/MainActivity.kt | sed -n '225,255p'
 
       - name: 6. Compile menjadi APK Debug
         run: gradle assembleDebug --no-daemon
