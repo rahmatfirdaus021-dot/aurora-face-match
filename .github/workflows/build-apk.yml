@@ -42,35 +42,16 @@ jobs:
 
       - name: 5b. Cek & perbaiki otomatis baris 238 MainActivity
         run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          p = Path("app/src/main/java/com/aurora/facematch/MainActivity.kt")
-          lines = p.read_text(encoding="utf-8").replace("\r\n", "\n").splitlines(True)
-          print("=== ISI SEBELUM (baris 225-248) ===")
-          for i in range(224, min(248, len(lines))):
-              print(f"{i+1}: {lines[i]}", end="")
-          pad_expr = ".toString().padStart(2, '0')"
-          new_lines = []
-          replaced = False
-          for line in lines:
-              if "similarityText" in line and ".format" in line:
-                  indent = line[:len(line) - len(line.lstrip())]
-                  new_lines.append(indent + "val cosCenti = kotlin.math.round(sim * 100f).toInt()\n")
-                  new_lines.append(indent + 'val cosSign = if (cosCenti < 0) "-" else ""\n')
-                  new_lines.append(indent + "val cosAbs = kotlin.math.abs(cosCenti)\n")
-                  new_lines.append(indent + 'similarityText = pct.toString() + "% (cos=" + cosSign + (cosAbs / 100) + "." + (cosAbs % 100)' + pad_expr + ' + ")"\n')
-                  replaced = True
-              else:
-                  new_lines.append(line)
-          if replaced:
-              p.write_text("".join(new_lines), encoding="utf-8")
-              print("\n=== AUTO-PATCH SELESAI ===")
-          else:
-              print("\n=== POLA TIDAK DITEMUKAN ===")
-              for i, line in enumerate(lines):
-                  if "format" in line:
-                      print(f"Baris {i+1}: {line}", end="")
-          PY
+          FILE="app/src/main/java/com/aurora/facematch/MainActivity.kt"
+          echo "=== ISI SEBELUM (baris 225-250) ==="
+          nl -ba "$FILE" | sed -n '225,250p'
+          REPL='similarityText = pct.toString() + "% (cos=" + '
+          REPL+='kotlin.math.round(sim * 100f).toInt().let { '
+          REPL+='(if (it < 0) "-" else "") + (kotlin.math.abs(it) / 100) + "." + '
+          REPL+='((kotlin.math.abs(it) % 100) + 100).toString().substring(1) } + ")"'
+          sed -i "s|similarityText.*\.format.*|$REPL|" "$FILE"
+          echo "=== ISI SESUDAH (baris 234-246) ==="
+          nl -ba "$FILE" | sed -n '234,246p'
 
       - name: 6. Compile menjadi APK Debug
         run: gradle assembleDebug --no-daemon
