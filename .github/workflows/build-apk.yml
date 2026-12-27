@@ -40,18 +40,26 @@ jobs:
           cache-provider: basic
           validate-wrappers: false
 
-     - name: 5b. Cek & perbaiki otomatis MainActivity
+      - name: 5b. Cek baris 234-246 MainActivity (detail kolom 42)
         run: |
-          FILE="app/src/main/java/com/aurora/facematch/MainActivity.kt"
-          echo "=== CARI BARIS TARGET ==="
-          grep -nE "similarityText|isMatch|raw\.copy|\.format" "$FILE" || true
-          echo "=== ISI SEBELUM (baris 245-265) ==="
-          nl -ba "$FILE" | sed -n '245,265p'
-          REPL='similarityText = pct.toString() + "% (cos=" + kotlin.math.round(sim * 100f).toInt().let { (if (it < 0) "-" else "") + (kotlin.math.abs(it) / 100) + "." + ((kotlin.math.abs(it) % 100) + 100).toString().substring(1) } + ")"'
-          sed -i "s|similarityText.*\.format.*|$REPL|" "$FILE"
-          sed -i 's|return raw.copy(Bitmap.Config.ARGB_8888, false)[[:space:]]*$|return raw.copy(Bitmap.Config.ARGB_8888, false) ?: error("Gagal salin")|' "$FILE"
-          echo "=== ISI SESUDAH (baris 245-265) ==="
-          nl -ba "$FILE" | sed -n '245,265p'
+          python3 - <<'PY'
+          path = "app/src/main/java/com/aurora/facematch/MainActivity.kt"
+          with open(path, "r", encoding="utf-8", errors="replace") as f:
+              lines = f.read().splitlines()
+          print(f"TOTAL_LINES={len(lines)}")
+          print("HAS_FORMAT_COSINE=" + str(any("fun formatCosine" in l for l in lines)))
+          for idx, l in enumerate(lines, 1):
+              if "isMatch" in l or "similarityText" in l:
+                  print(f"HIT {idx}|{l}")
+          print("--- LINES 234-246 ---")
+          for i in range(233, min(246, len(lines))):
+              line = lines[i]
+              print(f"{i+1:3d}|{line}")
+              if i+1 in (238, 239):
+                  print("   |" + " " * 41 + "^(42)")
+              if any(ord(c) < 32 or ord(c) > 126 for c in line):
+                  print(f"   |REPR={line!r}")
+          PY
 
 
       - name: 6. Compile menjadi APK Debug
