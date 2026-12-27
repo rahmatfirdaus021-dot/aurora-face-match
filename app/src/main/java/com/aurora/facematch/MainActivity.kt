@@ -30,20 +30,27 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -52,8 +59,12 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -61,6 +72,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -69,9 +81,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -83,22 +98,23 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
-import kotlin.math.round
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             MaterialTheme {
-                AuroraNativeStarterScreen()
+                AuroraFaceMatchApp()
             }
         }
     }
 }
+
+private enum class AppScreen { SETUP, CAPTURE_REF, VERIFY, RESULT }
+private enum class VerifyStage { FACE_MATCH, RGB_FLASH, ACTION, RECHECK }
 
 private data class FlashColorStep(
     val label: String,
@@ -113,15 +129,9 @@ private val FLASH_STEPS = listOf(
     FlashColorStep("Biru", Color(0xFF1C3DFF), false)
 )
 
-private fun formatCosine(value: Float): String {
-    if (value.isNaN() || value.isInfinite()) return "0.00"
-    val scaled = round(value * 100f).toInt()
-    val sign = if (scaled < 0) "-" else ""
-    val absVal = abs(scaled)
-    val whole = absVal / 100
-    val frac = (absVal % 100).toString().padStart(2, '0')
-    return sign + whole + "." + frac
-}
+private val RANDOM_COUNT_OPTIONS = listOf(1, 2, 3, 4, 5, 8)
+private const val ACTION_TIMEOUT_MS = 20_000L
+private const val RECHECK_TIMEOUT_MS = 12_000L
 
 @androidx.annotation.OptIn(ExperimentalCamera2Interop::class)
 private fun Camera.setRgbFlashLock(locked: Boolean) {
@@ -169,8 +179,40 @@ private fun rotateAndMirror(
     return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
 }
 
+private data class VerificationConfig(
+    val sensitivity: Sensitivity,
+    val flashEnabled: Boolean,
+    val recheckEnabled: Boolean,
+    val queue: List<LivenessAction>
+)
+
+private data class PipelineChip(
+    val number: Int,
+    val label: String,
+    val stage: VerifyStage,
+    val badgeColor: Color
+)
+
+private fun buildPipelineChips(
+    flashEnabled: Boolean,
+    recheckEnabled: Boolean,
+    actionCount: Int
+): List<PipelineChip> {
+    val list = mutableListOf<PipelineChip>()
+    var n = 1
+    list += PipelineChip(n++, "Cek & Cocok", VerifyStage.FACE_MATCH, AuroraGreen)
+    if (flashEnabled) {
+        list += PipelineChip(n++, "RGB Flash", VerifyStage.RGB_FLASH, AuroraOrange)
+    }
+    list += PipelineChip(n++, "Aksi ($actionCount)", VerifyStage.ACTION, AuroraOrange)
+    if (recheckEnabled) {
+        list += PipelineChip(n, "Re-check", VerifyStage.RECHECK, AuroraGreen)
+    }
+    return list
+}
+
 @Composable
-private fun AuroraNativeStarterScreen() {
+private fun AuroraFaceMatchApp() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
@@ -179,125 +221,401 @@ private fun AuroraNativeStarterScreen() {
         (context as? Activity)?.let { ScreenBrightnessGuard(it) }
     }
 
+    var screen by remember { mutableStateOf(AppScreen.SETUP) }
+
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED
         )
     }
-
+    var pendingCameraScreen by remember { mutableStateOf<AppScreen?>(null) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
+        if (granted && pendingCameraScreen != null) {
+            screen = pendingCameraScreen!!
+        }
+        pendingCameraScreen = null
     }
 
-    LaunchedEffect(Unit) {
-        if (!hasCameraPermission) {
+    fun openCameraScreen(target: AppScreen) {
+        if (hasCameraPermission) {
+            screen = target
+        } else {
+            pendingCameraScreen = target
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
-    // State tampilan UI
-    var delegateText by remember { mutableStateOf("Memuat...") }
-    var aiStatus by remember { mutableStateOf("Menyiapkan model offline...") }
-    var faceCount by remember { mutableIntStateOf(0) }
-    var skinY by remember { mutableFloatStateOf(0f) }
-    var rgbText by remember { mutableStateOf("0, 0, 0") }
-    var similarityText by remember { mutableStateOf("--") }
-    var isMatch by remember { mutableStateOf<Boolean?>(null) }
-    var refStatus by remember { mutableStateOf("Belum ada foto acuan") }
-    var embedderReady by remember { mutableStateOf(false) }
+    // Pengaturan pengguna (sesuai UI)
+    var sensitivity by remember { mutableStateOf(Sensitivity.SEDANG) }
+    var challengeMode by remember { mutableStateOf(ChallengeMode.CUSTOM) }
+    var randomCount by remember { mutableIntStateOf(3) }
+    val selectedActions = remember { mutableStateListOf(LivenessAction.TURN_RIGHT) }
+    var flashEnabled by remember { mutableStateOf(true) }
+    var recheckEnabled by remember { mutableStateOf(true) }
 
-    // State kamera & Flash RGB
+    // State model & foto acuan
+    var delegateText by remember { mutableStateOf("...") }
+    var aiStatus by remember { mutableStateOf("Menyiapkan model offline...") }
+    var embedderReady by remember { mutableStateOf(false) }
+    var refThumbnail by remember { mutableStateOf<Bitmap?>(null) }
+    var refTitle by remember { mutableStateOf("Belum ada foto acuan") }
+    var refSubtitle by remember {
+        mutableStateOf("Pilih foto dari galeri atau ambil foto langsung yang menghadap ke depan.")
+    }
+    var refHasError by remember { mutableStateOf(false) }
+    var refBusy by remember { mutableStateOf(false) }
+
+    // State live kamera & verifikasi
     var activeCamera by remember { mutableStateOf<Camera?>(null) }
-    var isFlashing by remember { mutableStateOf(false) }
+    var liveFaceCount by remember { mutableIntStateOf(0) }
+    var liveSkinY by remember { mutableFloatStateOf(0f) }
+    var liveSimilarityPct by remember { mutableStateOf<Int?>(null) }
+    var liveCosine by remember { mutableStateOf<Float?>(null) }
+    var livePrompt by remember { mutableStateOf("Arahkan 1 wajah ke dalam lingkaran") }
+
+    var verifyConfig by remember {
+        mutableStateOf(
+            VerificationConfig(
+                sensitivity = Sensitivity.SEDANG,
+                flashEnabled = true,
+                recheckEnabled = true,
+                queue = listOf(LivenessAction.TURN_RIGHT)
+            )
+        )
+    }
+    var verifyStage by remember { mutableStateOf(VerifyStage.FACE_MATCH) }
     var flashIdx by remember { mutableIntStateOf(0) }
-    var flashLog by remember { mutableStateOf("Siap uji Flash RGB + Kunci AE/AWB") }
+    var actionIndex by remember { mutableIntStateOf(0) }
+    var actionProgress by remember { mutableFloatStateOf(0f) }
+    var actionStatus by remember { mutableStateOf("") }
+    var actionTimeLeftSec by remember { mutableIntStateOf((ACTION_TIMEOUT_MS / 1000L).toInt()) }
+    var actionCelebration by remember { mutableStateOf(false) }
+    var recheckTimeLeftSec by remember { mutableIntStateOf((RECHECK_TIMEOUT_MS / 1000L).toInt()) }
+    var sessionTick by remember { mutableIntStateOf(0) }
+
+    // Hasil verifikasi untuk layar RESULT
+    var initialMatchPct by remember { mutableStateOf<Int?>(null) }
+    var initialMatchCos by remember { mutableStateOf<Float?>(null) }
+    val flashRecords = remember { mutableStateListOf<FlashStepRecord>() }
+    val actionRecords = remember { mutableStateListOf<ActionStepRecord>() }
+    var recheckPassed by remember { mutableStateOf<Boolean?>(null) }
+    var recheckPct by remember { mutableStateOf<Int?>(null) }
+    var recheckCos by remember { mutableStateOf<Float?>(null) }
+    var sessionLightLabel by remember { mutableStateOf("-") }
 
     // Referensi lintas-thread
+    val screenRef = remember { AtomicReference(AppScreen.SETUP) }
+    val stageRef = remember { AtomicReference(VerifyStage.FACE_MATCH) }
+    val configRef = remember { AtomicReference(verifyConfig) }
+    val actionIndexRef = remember { AtomicLong(0L) }
+    val actionStartRef = remember { AtomicLong(0L) }
+    val trackerRef = remember { AtomicReference<ActionTracker?>(null) }
+    val actionLockedRef = remember { AtomicLong(0L) } // 1 = menunggu transisi selesai
+    val matchStreakRef = remember { AtomicLong(0L) }
     val liveBitmapRef = remember { AtomicReference<Bitmap?>(null) }
     val lastFrameTsRef = remember { AtomicLong(0L) }
     val lastEmbedAtRef = remember { AtomicLong(0L) }
     val refEmbeddingRef = remember { AtomicReference<FloatArray?>(null) }
     val embedderRef = remember { AtomicReference<FaceEmbedder?>(null) }
-    val isFlashingRef = remember { AtomicBoolean(false) }
     val latestRgbRef = remember { AtomicReference(RgbSample(0f, 0f, 0f, 0f)) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+
+    LaunchedEffect(screen) { screenRef.set(screen) }
+    LaunchedEffect(verifyStage) { stageRef.set(verifyStage) }
+    LaunchedEffect(verifyConfig) { configRef.set(verifyConfig) }
+
+    fun finishSession() {
+        brightnessGuard?.restore()
+        runCatching { activeCamera?.setRgbFlashLock(false) }
+        screen = AppScreen.RESULT
+    }
+
+    fun advanceAfterAction(passed: Boolean, elapsedMs: Long) {
+        val cfg = configRef.get()
+        val idx = actionIndexRef.get().toInt()
+        val act = cfg.queue.getOrNull(idx) ?: return
+        actionRecords.add(ActionStepRecord(act, passed, elapsedMs))
+        val nextIdx = idx + 1
+        if (nextIdx < cfg.queue.size) {
+            actionIndexRef.set(nextIdx.toLong())
+            actionIndex = nextIdx
+            trackerRef.set(ActionTracker(cfg.queue[nextIdx]))
+            actionStartRef.set(SystemClock.uptimeMillis())
+            actionProgress = 0f
+            actionStatus = cfg.queue[nextIdx].instruction
+            actionTimeLeftSec = (ACTION_TIMEOUT_MS / 1000L).toInt()
+            actionCelebration = false
+            actionLockedRef.set(0L)
+        } else if (cfg.recheckEnabled) {
+            matchStreakRef.set(0L)
+            lastEmbedAtRef.set(0L)
+            actionCelebration = false
+            actionLockedRef.set(0L)
+            recheckTimeLeftSec = (RECHECK_TIMEOUT_MS / 1000L).toInt()
+            livePrompt = "Hadapkan wajah ke depan untuk cek ulang"
+            verifyStage = VerifyStage.RECHECK
+        } else {
+            actionCelebration = false
+            actionLockedRef.set(0L)
+            finishSession()
+        }
+    }
+
+    fun startVerification() {
+        if (refEmbeddingRef.get() == null || !embedderReady) return
+        val queue = if (challengeMode == ChallengeMode.RANDOM) {
+            LivenessAction.entries.shuffled().take(randomCount.coerceIn(1, LivenessAction.entries.size))
+        } else {
+            LivenessAction.entries.filter { it in selectedActions }
+        }
+        if (queue.isEmpty()) return
+
+        verifyConfig = VerificationConfig(
+            sensitivity = sensitivity,
+            flashEnabled = flashEnabled,
+            recheckEnabled = recheckEnabled,
+            queue = queue
+        )
+        configRef.set(verifyConfig)
+        initialMatchPct = null
+        initialMatchCos = null
+        flashRecords.clear()
+        actionRecords.clear()
+        recheckPassed = null
+        recheckPct = null
+        recheckCos = null
+        liveSimilarityPct = null
+        liveCosine = null
+        livePrompt = "Arahkan 1 wajah menghadap ke depan"
+        matchStreakRef.set(0L)
+        lastEmbedAtRef.set(0L)
+        actionIndexRef.set(0L)
+        actionIndex = 0
+        actionProgress = 0f
+        actionStatus = queue.first().instruction
+        actionCelebration = false
+        actionLockedRef.set(0L)
+        trackerRef.set(ActionTracker(queue.first()))
+        flashIdx = 0
+        verifyStage = VerifyStage.FACE_MATCH
+        sessionTick++
+        openCameraScreen(AppScreen.VERIFY)
+    }
 
     val landmarkerBundle = remember {
         runCatching {
             FaceLandmarkerHelper.createLive(
                 context = context,
                 onResult = { result ->
+                    val currentScreen = screenRef.get()
+                    if (currentScreen != AppScreen.CAPTURE_REF && currentScreen != AppScreen.VERIFY) {
+                        return@createLive
+                    }
                     val faces = result.faceLandmarks()
                     val count = faces.size
                     val frame = liveBitmapRef.get()
 
-                    if (count == 1 && frame != null) {
-                        val lm = faces[0]
-                        val faceW = abs(lm[454].x() - lm[234].x())
-                        val boxFrac = (faceW * 0.22f).coerceIn(0.05f, 0.11f)
-                        val sample = FaceMath.sampleSkinRoi(
-                            bitmap = frame,
-                            foreheadX = lm[151].x(),
-                            foreheadY = lm[151].y(),
-                            leftCheekX = (lm[50].x() + lm[118].x() + lm[205].x()) / 3f,
-                            leftCheekY = (lm[50].y() + lm[118].y() + lm[205].y()) / 3f,
-                            rightCheekX = (lm[280].x() + lm[347].x() + lm[425].x()) / 3f,
-                            rightCheekY = (lm[280].y() + lm[347].y() + lm[425].y()) / 3f,
-                            boxFrac = boxFrac
-                        )
-                        latestRgbRef.set(sample)
-                        val rgbFormatted = sample.r.toInt().toString() + ", " + sample.g.toInt() + ", " + sample.b.toInt()
+                    if (count != 1 || frame == null) {
+                        matchStreakRef.set(0L)
+                        mainExecutor.execute {
+                            liveFaceCount = count
+                            if (currentScreen == AppScreen.CAPTURE_REF) {
+                                livePrompt = if (count == 0) {
+                                    "Wajah belum terlihat"
+                                } else {
+                                    "Terdeteksi $count wajah — harus 1 wajah"
+                                }
+                            } else if (stageRef.get() == VerifyStage.FACE_MATCH || stageRef.get() == VerifyStage.RECHECK) {
+                                livePrompt = if (count == 0) {
+                                    "Arahkan wajah ke dalam lingkaran"
+                                } else {
+                                    "Pastikan hanya 1 wajah di kamera"
+                                }
+                            }
+                        }
+                        return@createLive
+                    }
 
-                        var nextSimText: String? = null
-                        var nextMatch: Boolean? = null
-                        val ref = refEmbeddingRef.get()
-                        val emb = embedderRef.get()
-                        val now = SystemClock.uptimeMillis()
+                    val lm = faces[0]
+                    val faceW = abs(lm[454].x() - lm[234].x())
+                    val boxFrac = (faceW * 0.22f).coerceIn(0.05f, 0.11f)
+                    val sample = FaceMath.sampleSkinRoi(
+                        bitmap = frame,
+                        foreheadX = lm[151].x(),
+                        foreheadY = lm[151].y(),
+                        leftCheekX = (lm[50].x() + lm[118].x() + lm[205].x()) / 3f,
+                        leftCheekY = (lm[50].y() + lm[118].y() + lm[205].y()) / 3f,
+                        rightCheekX = (lm[280].x() + lm[347].x() + lm[425].x()) / 3f,
+                        rightCheekY = (lm[280].y() + lm[347].y() + lm[425].y()) / 3f,
+                        boxFrac = boxFrac
+                    )
+                    latestRgbRef.set(sample)
+                    val metrics = LivenessDetector.extractMetrics(result, lm)
 
-                        if (ref != null && emb != null && !isFlashingRef.get() && now - lastEmbedAtRef.get() >= 750L) {
-                            lastEmbedAtRef.set(now)
-                            try {
-                                val crop = FaceLandmarkerHelper.cropByLandmarks(frame, lm)
-                                val vec = emb.extractEmbedding(crop)
-                                val sim = FaceMath.cosineSimilarity(ref, vec)
-                                val pct = FaceMath.cosineToPercent(sim)
-                                val cosStr = formatCosine(sim)
-                                nextSimText = pct.toString() + "% (cos=" + cosStr + ")"
-                                nextMatch = sim >= 0.60f
-                            } catch (_: Throwable) {
-                                // Abaikan frame gagal agar stream tetap jalan
+                    if (currentScreen == AppScreen.CAPTURE_REF) {
+                        mainExecutor.execute {
+                            liveFaceCount = 1
+                            liveSkinY = sample.y
+                            livePrompt = if (metrics.isFacingForward) {
+                                "Wajah siap difoto — tekan tombol di bawah"
+                            } else {
+                                "Hadapkan wajah lurus ke depan"
+                            }
+                        }
+                        return@createLive
+                    }
+
+                    val stage = stageRef.get()
+                    val cfg = configRef.get()
+                    val ref = refEmbeddingRef.get()
+                    val emb = embedderRef.get()
+                    val now = SystemClock.uptimeMillis()
+
+                    when (stage) {
+                        VerifyStage.FACE_MATCH -> {
+                            var simUpdate: Float? = null
+                            var pctUpdate: Int? = null
+                            var shouldAdvance = false
+                            if (!metrics.isFacingForward) {
+                                matchStreakRef.set(0L)
+                            } else if (ref != null && emb != null && now - lastEmbedAtRef.get() >= 450L) {
+                                lastEmbedAtRef.set(now)
+                                try {
+                                    val crop = FaceLandmarkerHelper.cropByLandmarks(frame, lm)
+                                    val vec = emb.extractEmbedding(crop)
+                                    val sim = FaceMath.cosineSimilarity(ref, vec)
+                                    simUpdate = sim
+                                    pctUpdate = FaceMath.cosineToPercent(sim)
+                                    if (sim >= cfg.sensitivity.minCosine) {
+                                        val s = matchStreakRef.incrementAndGet()
+                                        if (s >= 2L) shouldAdvance = true
+                                    } else {
+                                        matchStreakRef.set(0L)
+                                    }
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            mainExecutor.execute {
+                                liveFaceCount = 1
+                                liveSkinY = sample.y
+                                if (simUpdate != null && pctUpdate != null) {
+                                    liveCosine = simUpdate
+                                    liveSimilarityPct = pctUpdate
+                                }
+                                livePrompt = when {
+                                    !metrics.isFacingForward -> "Hadapkan wajah lurus ke depan"
+                                    simUpdate != null && simUpdate >= cfg.sensitivity.minCosine -> "Wajah cocok! Tahan sebentar..."
+                                    simUpdate != null -> "Kemiripan ${pctUpdate}% (butuh ${cfg.sensitivity.minPercent}%)"
+                                    else -> "Mencocokkan wajah dengan foto acuan..."
+                                }
+                                if (shouldAdvance && stageRef.get() == VerifyStage.FACE_MATCH) {
+                                    initialMatchPct = liveSimilarityPct
+                                    initialMatchCos = liveCosine
+                                    sessionLightLabel = FaceMath.getLightProfile(
+                                        if (sample.y > 0f) sample.y else 120f
+                                    ).label
+                                    if (cfg.flashEnabled) {
+                                        verifyStage = VerifyStage.RGB_FLASH
+                                    } else {
+                                        actionStartRef.set(SystemClock.uptimeMillis())
+                                        trackerRef.set(ActionTracker(cfg.queue.first()))
+                                        actionStatus = cfg.queue.first().instruction
+                                        actionProgress = 0f
+                                        verifyStage = VerifyStage.ACTION
+                                    }
+                                }
                             }
                         }
 
-                        val simSnapshot = nextSimText
-                        val matchSnapshot = nextMatch
-
-                        mainExecutor.execute {
-                            faceCount = count
-                            skinY = sample.y
-                            rgbText = rgbFormatted
-                            if (simSnapshot != null && matchSnapshot != null) {
-                                similarityText = simSnapshot
-                                isMatch = matchSnapshot
+                        VerifyStage.RGB_FLASH -> {
+                            mainExecutor.execute {
+                                liveFaceCount = 1
+                                liveSkinY = sample.y
                             }
                         }
-                    } else {
-                        mainExecutor.execute {
-                            faceCount = count
+
+                        VerifyStage.ACTION -> {
+                            if (actionLockedRef.get() == 1L) return@createLive
+                            val tracker = trackerRef.get() ?: return@createLive
+                            val upd = tracker.update(metrics)
+                            val elapsed = (now - actionStartRef.get()).coerceAtLeast(0L)
+                            if (upd.completed) {
+                                actionLockedRef.set(1L)
+                            }
+                            mainExecutor.execute {
+                                liveFaceCount = 1
+                                liveSkinY = sample.y
+                                actionProgress = upd.progress
+                                actionStatus = upd.statusText
+                                if (upd.completed && stageRef.get() == VerifyStage.ACTION) {
+                                    actionCelebration = true
+                                    scope.launch {
+                                        delay(420)
+                                        if (screenRef.get() == AppScreen.VERIFY && stageRef.get() == VerifyStage.ACTION) {
+                                            advanceAfterAction(passed = true, elapsedMs = elapsed)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        VerifyStage.RECHECK -> {
+                            var simUpdate: Float? = null
+                            var pctUpdate: Int? = null
+                            var passedNow = false
+                            if (metrics.isFacingForward && ref != null && emb != null && now - lastEmbedAtRef.get() >= 450L) {
+                                lastEmbedAtRef.set(now)
+                                try {
+                                    val crop = FaceLandmarkerHelper.cropByLandmarks(frame, lm)
+                                    val vec = emb.extractEmbedding(crop)
+                                    val sim = FaceMath.cosineSimilarity(ref, vec)
+                                    simUpdate = sim
+                                    pctUpdate = FaceMath.cosineToPercent(sim)
+                                    if (sim >= cfg.sensitivity.minCosine) {
+                                        val s = matchStreakRef.incrementAndGet()
+                                        if (s >= 2L) passedNow = true
+                                    } else {
+                                        matchStreakRef.set(0L)
+                                    }
+                                } catch (_: Throwable) {
+                                }
+                            }
+                            mainExecutor.execute {
+                                liveFaceCount = 1
+                                liveSkinY = sample.y
+                                if (simUpdate != null && pctUpdate != null) {
+                                    recheckCos = simUpdate
+                                    recheckPct = pctUpdate
+                                    liveCosine = simUpdate
+                                    liveSimilarityPct = pctUpdate
+                                }
+                                livePrompt = when {
+                                    !metrics.isFacingForward -> "Hadapkan wajah kembali ke depan"
+                                    passedNow -> "Identitas terkonfirmasi!"
+                                    simUpdate != null && simUpdate >= cfg.sensitivity.minCosine -> "Cocok! Menutup verifikasi..."
+                                    simUpdate != null -> "Cek ulang: ${pctUpdate}% (butuh ${cfg.sensitivity.minPercent}%)"
+                                    else -> "Memastikan wajah masih orang yang sama..."
+                                }
+                                if (passedNow && stageRef.get() == VerifyStage.RECHECK) {
+                                    recheckPassed = true
+                                    finishSession()
+                                }
+                            }
                         }
                     }
                 },
                 onError = { msg ->
                     mainExecutor.execute {
-                        aiStatus = "Error AI: " + msg
+                        aiStatus = "Error AI: $msg"
                     }
                 }
             )
         }.onFailure { err ->
-            aiStatus = "Gagal muat MediaPipe: " + err.message
+            aiStatus = "Gagal muat MediaPipe: ${err.message}"
         }.getOrNull()
     }
 
@@ -310,9 +628,123 @@ private fun AuroraNativeStarterScreen() {
         }.onSuccess { instance ->
             embedderRef.set(instance)
             embedderReady = true
-            aiStatus = "MediaPipe (" + delegateText + ") + MobileFaceNet siap (Offline)"
+            aiStatus = "Offline siap • MediaPipe ($delegateText) + MobileFaceNet"
         }.onFailure { err ->
-            aiStatus = "Gagal muat MobileFaceNet: " + err.message
+            aiStatus = "Gagal muat MobileFaceNet: ${err.message}"
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            brightnessGuard?.restore()
+            runCatching { landmarkerBundle?.landmarker?.close() }
+            runCatching { embedderRef.get()?.close() }
+            analysisExecutor.shutdown()
+        }
+    }
+
+    // Jalankan sekuens Flash RGB Aurora saat masuk tahap RGB_FLASH
+    LaunchedEffect(screen, verifyStage, sessionTick) {
+        if (screen != AppScreen.VERIFY || verifyStage != VerifyStage.RGB_FLASH) return@LaunchedEffect
+        val base = latestRgbRef.get()
+        flashRecords.clear()
+        brightnessGuard?.boostToMax()
+        runCatching { activeCamera?.setRgbFlashLock(true) }
+        delay(220)
+        try {
+            for (i in FLASH_STEPS.indices) {
+                flashIdx = i
+                delay(550)
+                val cur = latestRgbRef.get()
+                flashRecords.add(
+                    FlashStepRecord(
+                        label = FLASH_STEPS[i].label,
+                        dr = (cur.r - base.r).toInt(),
+                        dg = (cur.g - base.g).toInt(),
+                        db = (cur.b - base.b).toInt()
+                    )
+                )
+            }
+        } finally {
+            runCatching { activeCamera?.setRgbFlashLock(false) }
+            brightnessGuard?.restore()
+        }
+        if (screen == AppScreen.VERIFY && verifyStage == VerifyStage.RGB_FLASH) {
+            val firstAct = verifyConfig.queue.first()
+            actionIndexRef.set(0L)
+            actionIndex = 0
+            trackerRef.set(ActionTracker(firstAct))
+            actionStartRef.set(SystemClock.uptimeMillis())
+            actionProgress = 0f
+            actionStatus = firstAct.instruction
+            actionTimeLeftSec = (ACTION_TIMEOUT_MS / 1000L).toInt()
+            verifyStage = VerifyStage.ACTION
+        }
+    }
+
+    // Timer batas waktu setiap aksi
+    LaunchedEffect(screen, verifyStage, actionIndex, sessionTick) {
+        if (screen != AppScreen.VERIFY || verifyStage != VerifyStage.ACTION) return@LaunchedEffect
+        val start = SystemClock.uptimeMillis()
+        actionStartRef.set(start)
+        while (screen == AppScreen.VERIFY && verifyStage == VerifyStage.ACTION) {
+            val elapsed = SystemClock.uptimeMillis() - start
+            val left = ((ACTION_TIMEOUT_MS - elapsed) / 1000L).coerceAtLeast(0L).toInt()
+            actionTimeLeftSec = left
+            if (elapsed >= ACTION_TIMEOUT_MS && actionLockedRef.get() == 0L) {
+                actionLockedRef.set(1L)
+                advanceAfterAction(passed = false, elapsedMs = elapsed)
+                break
+            }
+            delay(200)
+        }
+    }
+
+    // Timer batas waktu re-check anti-tukar wajah
+    LaunchedEffect(screen, verifyStage, sessionTick) {
+        if (screen != AppScreen.VERIFY || verifyStage != VerifyStage.RECHECK) return@LaunchedEffect
+        val start = SystemClock.uptimeMillis()
+        while (screen == AppScreen.VERIFY && verifyStage == VerifyStage.RECHECK) {
+            val elapsed = SystemClock.uptimeMillis() - start
+            recheckTimeLeftSec = ((RECHECK_TIMEOUT_MS - elapsed) / 1000L).coerceAtLeast(0L).toInt()
+            if (elapsed >= RECHECK_TIMEOUT_MS) {
+                recheckPassed = false
+                finishSession()
+                break
+            }
+            delay(200)
+        }
+    }
+
+    fun applyReferenceBitmap(sourceBitmap: Bitmap) {
+        if (!embedderReady) return
+        scope.launch {
+            refBusy = true
+            refHasError = false
+            refTitle = "Memvalidasi 1 wajah di foto..."
+            refSubtitle = "Tunggu sebentar, model sedang mengekstrak fitur wajah."
+            val result = withContext(Dispatchers.Default) {
+                runCatching {
+                    val crop = FaceLandmarkerHelper.cropFaceFromPhoto(context, sourceBitmap).getOrThrow()
+                    val emb = embedderRef.get() ?: error("Model MobileFaceNet belum siap.")
+                    val vec = emb.extractEmbedding(crop)
+                    Pair(crop, vec)
+                }
+            }
+            refBusy = false
+            result.onSuccess { (crop, vec) ->
+                refEmbeddingRef.set(vec)
+                refThumbnail = crop
+                refHasError = false
+                refTitle = "Foto acuan siap!"
+                refSubtitle = "Vektor wajah ${vec.size}-D tersimpan offline di perangkat."
+            }.onFailure { err ->
+                refEmbeddingRef.set(null)
+                refThumbnail = null
+                refHasError = true
+                refTitle = "Foto ditolak"
+                refSubtitle = err.message ?: "Pastikan foto berisi tepat 1 wajah jelas."
+            }
         }
     }
 
@@ -321,290 +753,1292 @@ private fun AuroraNativeStarterScreen() {
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            refStatus = "Memvalidasi 1 wajah di foto..."
-            val result = withContext(Dispatchers.Default) {
-                runCatching {
-                    val bmp = decodeScaledBitmap(context, uri)
-                    val crop = FaceLandmarkerHelper.cropFaceFromPhoto(context, bmp).getOrThrow()
-                    val emb = embedderRef.get() ?: error("Model MobileFaceNet belum siap.")
-                    emb.extractEmbedding(crop)
+            val bmpRes = withContext(Dispatchers.Default) {
+                runCatching { decodeScaledBitmap(context, uri) }
+            }
+            bmpRes.onSuccess { applyReferenceBitmap(it) }
+                .onFailure { err ->
+                    refHasError = true
+                    refTitle = "Gagal membaca foto"
+                    refSubtitle = err.message ?: "File gambar tidak didukung."
                 }
-            }
-            result.onSuccess { vec ->
-                refEmbeddingRef.set(vec)
-                refStatus = "Foto acuan siap! (vektor " + vec.size + "-D)"
-            }.onFailure { err ->
-                refEmbeddingRef.set(null)
-                refStatus = "Ditolak: " + err.message
-            }
         }
     }
 
-    val currentFlash = if (isFlashing) FLASH_STEPS[flashIdx] else null
-    val pageBg = currentFlash?.color ?: Color(0xFFF5F5F5)
+    when (screen) {
+        AppScreen.SETUP -> {
+            val currentActionCount = if (challengeMode == ChallengeMode.RANDOM) {
+                randomCount
+            } else {
+                selectedActions.size
+            }
+            val canStart = embedderReady &&
+                !refBusy &&
+                refThumbnail != null &&
+                currentActionCount > 0
+
+            SetupScreen(
+                aiStatus = aiStatus,
+                embedderReady = embedderReady,
+                refBusy = refBusy,
+                refThumbnail = refThumbnail,
+                refTitle = refTitle,
+                refSubtitle = refSubtitle,
+                refHasError = refHasError,
+                sensitivity = sensitivity,
+                onSensitivityChange = { sensitivity = it },
+                challengeMode = challengeMode,
+                onChallengeModeChange = { challengeMode = it },
+                randomCount = randomCount,
+                onRandomCountChange = { randomCount = it },
+                selectedActions = selectedActions,
+                onToggleAction = { act ->
+                    if (act in selectedActions) selectedActions.remove(act) else selectedActions.add(act)
+                },
+                onSelectAllActions = {
+                    selectedActions.clear()
+                    selectedActions.addAll(LivenessAction.entries)
+                },
+                onClearActions = { selectedActions.clear() },
+                flashEnabled = flashEnabled,
+                onFlashEnabledChange = { flashEnabled = it },
+                recheckEnabled = recheckEnabled,
+                onRecheckEnabledChange = { recheckEnabled = it },
+                canStart = canStart,
+                onPickGallery = {
+                    galleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
+                },
+                onCaptureDirect = {
+                    livePrompt = "Arahkan 1 wajah menghadap ke depan"
+                    openCameraScreen(AppScreen.CAPTURE_REF)
+                },
+                onStartVerify = { startVerification() }
+            )
+        }
+
+        AppScreen.CAPTURE_REF -> {
+            CaptureReferenceScreen(
+                lifecycleOwner = lifecycleOwner,
+                analysisExecutor = analysisExecutor,
+                landmarkerBundle = landmarkerBundle,
+                liveBitmapRef = liveBitmapRef,
+                lastFrameTsRef = lastFrameTsRef,
+                liveFaceCount = liveFaceCount,
+                livePrompt = livePrompt,
+                onCameraReady = { activeCamera = it },
+                onCapture = {
+                    val snap = liveBitmapRef.get()?.let { it.copy(Bitmap.Config.ARGB_8888, false) }
+                    if (snap != null) {
+                        screen = AppScreen.SETUP
+                        applyReferenceBitmap(snap)
+                    }
+                },
+                onBack = { screen = AppScreen.SETUP }
+            )
+        }
+
+        AppScreen.VERIFY -> {
+            VerifyScreen(
+                lifecycleOwner = lifecycleOwner,
+                analysisExecutor = analysisExecutor,
+                landmarkerBundle = landmarkerBundle,
+                liveBitmapRef = liveBitmapRef,
+                lastFrameTsRef = lastFrameTsRef,
+                config = verifyConfig,
+                stage = verifyStage,
+                flashIdx = flashIdx,
+                actionIndex = actionIndex,
+                actionProgress = actionProgress,
+                actionStatus = actionStatus,
+                actionTimeLeftSec = actionTimeLeftSec,
+                actionCelebration = actionCelebration,
+                recheckTimeLeftSec = recheckTimeLeftSec,
+                liveFaceCount = liveFaceCount,
+                liveSkinY = liveSkinY,
+                liveSimilarityPct = liveSimilarityPct,
+                liveCosine = liveCosine,
+                livePrompt = livePrompt,
+                onCameraReady = { activeCamera = it },
+                onCancel = {
+                    brightnessGuard?.restore()
+                    runCatching { activeCamera?.setRgbFlashLock(false) }
+                    screen = AppScreen.SETUP
+                }
+            )
+        }
+
+        AppScreen.RESULT -> {
+            ResultScreen(
+                config = verifyConfig,
+                initialMatchPct = initialMatchPct,
+                initialMatchCos = initialMatchCos,
+                flashRecords = flashRecords,
+                sessionLightLabel = sessionLightLabel,
+                actionRecords = actionRecords,
+                recheckPassed = recheckPassed,
+                recheckPct = recheckPct,
+                recheckCos = recheckCos,
+                onRetry = { startVerification() },
+                onBackSetup = { screen = AppScreen.SETUP }
+            )
+        }
+    }
+}
+
+@Composable
+private fun SetupScreen(
+    aiStatus: String,
+    embedderReady: Boolean,
+    refBusy: Boolean,
+    refThumbnail: Bitmap?,
+    refTitle: String,
+    refSubtitle: String,
+    refHasError: Boolean,
+    sensitivity: Sensitivity,
+    onSensitivityChange: (Sensitivity) -> Unit,
+    challengeMode: ChallengeMode,
+    onChallengeModeChange: (ChallengeMode) -> Unit,
+    randomCount: Int,
+    onRandomCountChange: (Int) -> Unit,
+    selectedActions: List<LivenessAction>,
+    onToggleAction: (LivenessAction) -> Unit,
+    onSelectAllActions: () -> Unit,
+    onClearActions: () -> Unit,
+    flashEnabled: Boolean,
+    onFlashEnabledChange: (Boolean) -> Unit,
+    recheckEnabled: Boolean,
+    onRecheckEnabledChange: (Boolean) -> Unit,
+    canStart: Boolean,
+    onPickGallery: () -> Unit,
+    onCaptureDirect: () -> Unit,
+    onStartVerify: () -> Unit
+) {
+    val actionCount = if (challengeMode == ChallengeMode.RANDOM) randomCount else selectedActions.size
+    val chips = buildPipelineChips(flashEnabled, recheckEnabled, actionCount)
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFFF5F5F7))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Card 1: Foto Acuan & Sensitivitas Pencocokan
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(18.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (refHasError) Color(0xFFFFF3F3) else Color(0xFFF8F8FA))
+                        .border(
+                            1.dp,
+                            if (refThumbnail != null) AuroraGreen.copy(alpha = 0.5f)
+                            else if (refHasError) Color(0xFFE53935).copy(alpha = 0.4f)
+                            else Color(0xFFE5E5EA),
+                            RoundedCornerShape(14.dp)
+                        )
+                        .padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(Color.White)
+                            .border(1.dp, Color(0xFFECECEF), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (refThumbnail != null) {
+                            Image(
+                                bitmap = refThumbnail.asImageBitmap(),
+                                contentDescription = "Foto acuan",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            ReferenceFaceAvatar(modifier = Modifier.size(58.dp))
+                        }
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = refTitle,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = when {
+                                refThumbnail != null -> AuroraGreen
+                                refHasError -> Color(0xFFD32F2F)
+                                else -> Color(0xFF1F1F1F)
+                            }
+                        )
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            text = refSubtitle,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = Color(0xFF666666)
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onPickGallery,
+                        enabled = embedderReady && !refBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFFDCDCE2)),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        GalleryLineIcon(color = AuroraOrange, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Pilih dari Galeri",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF222222),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Button(
+                        onClick = onCaptureDirect,
+                        enabled = embedderReady && !refBusy,
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AuroraPeachBg,
+                            contentColor = AuroraOrange
+                        ),
+                        border = BorderStroke(1.dp, AuroraOrange.copy(alpha = 0.35f)),
+                        elevation = ButtonDefaults.buttonElevation(0.dp, 0.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        CameraLineIcon(color = AuroraOrange, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            "Foto Langsung",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AuroraOrange,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Sensitivitas Pencocokan
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Sensitivitas Pencocokan",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color(0xFF222222)
+                        )
+                        Text(
+                            sensitivity.ruleLabel,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AuroraOrange
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Sensitivity.entries.forEach { opt ->
+                            val selected = opt == sensitivity
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) AuroraPeachBg else Color.White,
+                                border = BorderStroke(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) AuroraOrange else Color(0xFFE2E2E7)
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onSensitivityChange(opt) }
+                            ) {
+                                Text(
+                                    text = opt.label,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) AuroraOrange else Color(0xFF333333),
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 9.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 2: Ringkasan alur tahapan
+        PipelineBar(chips = chips, activeStage = null)
+
+        // Card 3: Tab Tes Acak / Pilih Aksi + grid 8 aksi
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(18.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Color(0xFFF2F2F5))
+                        .padding(4.dp)
+                ) {
+                    ChallengeMode.entries.forEach { mode ->
+                        val active = mode == challengeMode
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = if (active) Color.White else Color.Transparent,
+                            shadowElevation = if (active) 1.dp else 0.dp,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { onChallengeModeChange(mode) }
+                        ) {
+                            Text(
+                                text = mode.label,
+                                fontSize = 13.sp,
+                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                color = if (active) Color(0xFF1F1F1F) else Color(0xFF666666),
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier.padding(vertical = 9.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (challengeMode == ChallengeMode.RANDOM) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            "Jumlah Aksi Acak",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF1F1F1F)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            RANDOM_COUNT_OPTIONS.forEach { n ->
+                                val active = n == randomCount
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (active) AuroraPeachBg else Color(0xFFF8F8FA),
+                                    border = BorderStroke(
+                                        if (active) 1.5.dp else 1.dp,
+                                        if (active) AuroraOrange else Color(0xFFE2E2E7)
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable { onRandomCountChange(n) }
+                                ) {
+                                    Text(
+                                        text = n.toString(),
+                                        fontSize = 13.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (active) AuroraOrange else Color(0xFF333333),
+                                        textAlign = TextAlign.Center,
+                                        modifier = Modifier.padding(vertical = 9.dp)
+                                    )
+                                }
+                            }
+                        }
+                        Text(
+                            "Saat verifikasi dimulai, sistem mengacak $randomCount tantangan dari 8 aksi liveness (putar kepala, kedip, lirik, angguk, angkat alis, buka mulut).",
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = Color(0xFF666666)
+                        )
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "Pilih Aksi (${selectedActions.size}/${LivenessAction.entries.size})",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF1F1F1F)
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Semua",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AuroraOrange,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onSelectAllActions() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                            Text(" | ", fontSize = 12.sp, color = Color(0xFFCCCCCC))
+                            Text(
+                                "Hapus",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color(0xFF666666),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .clickable { onClearActions() }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+
+                    // Grid 2 kolom × 4 baris
+                    val rows = LivenessAction.entries.chunked(2)
+                    Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                        rows.forEach { pair ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(9.dp)
+                            ) {
+                                pair.forEach { act ->
+                                    val selected = act in selectedActions
+                                    ActionTile(
+                                        action = act,
+                                        selected = selected,
+                                        onClick = { onToggleAction(act) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Card 4: Toggle Flash RGB Aurora
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(18.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        RainbowDotIcon(modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            "Flash RGB Aurora",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFF1F1F1F)
+                        )
+                    }
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "Merah → Lime → Hijau → Biru setelah wajah cocok.",
+                        fontSize = 11.5.sp,
+                        color = Color(0xFF666666)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = flashEnabled,
+                    onCheckedChange = onFlashEnabledChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AuroraOrange,
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = Color(0xFFD5D5DC),
+                        uncheckedBorderColor = Color.Transparent
+                    )
+                )
+            }
+        }
+
+        // Card 5: Toggle Cek Ulang Anti-Tukar Wajah
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(18.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Cek Ulang Anti-Tukar Wajah",
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF1F1F1F)
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        "Pastikan orang di tahap akhir tetap sama dengan foto acuan.",
+                        fontSize = 11.5.sp,
+                        color = Color(0xFF666666)
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Switch(
+                    checked = recheckEnabled,
+                    onCheckedChange = onRecheckEnabledChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AuroraGreen,
+                        uncheckedThumbColor = Color.White,
+                        uncheckedTrackColor = Color(0xFFD5D5DC),
+                        uncheckedBorderColor = Color.Transparent
+                    )
+                )
+            }
+        }
+
+        // Tombol utama Mulai Verifikasi
+        Button(
+            onClick = onStartVerify,
+            enabled = canStart,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AuroraOrange,
+                disabledContainerColor = Color(0xFFFFC1B3)
+            ),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+        ) {
+            Text(
+                text = "Mulai Verifikasi",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+        }
+
+        Text(
+            text = when {
+                !embedderReady -> aiStatus
+                refThumbnail == null -> "Pilih atau ambil foto acuan terlebih dahulu • $aiStatus"
+                actionCount == 0 -> "Pilih minimal 1 aksi liveness untuk memulai"
+                else -> aiStatus
+            },
+            fontSize = 11.sp,
+            color = Color(0xFF777777),
+            textAlign = TextAlign.Center,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(bottom = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun ActionTile(
+    action: LivenessAction,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (selected) AuroraPeachBg else Color.White,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) AuroraOrange else Color(0xFFE5E5EA)
+        ),
+        modifier = modifier
+            .height(58.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FaceActionIcon(action = action, modifier = Modifier.size(38.dp))
+            Spacer(Modifier.width(7.dp))
+            Text(
+                text = action.title,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                color = if (selected) AuroraOrange else Color(0xFF222222),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+private fun PipelineBar(
+    chips: List<PipelineChip>,
+    activeStage: VerifyStage?
+) {
+    Surface(
+        color = Color.White,
+        shape = RoundedCornerShape(14.dp),
+        shadowElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            chips.forEachIndexed { idx, chip ->
+                val activeIdx = chips.indexOfFirst { it.stage == activeStage }
+                val isCurrent = activeStage != null && chip.stage == activeStage
+                val isDone = activeStage != null && activeIdx > idx
+                val badgeBg = when {
+                    isDone -> AuroraGreen
+                    isCurrent -> chip.badgeColor
+                    activeStage != null -> Color(0xFFE5E5EA)
+                    else -> chip.badgeColor.copy(alpha = 0.14f)
+                }
+                val badgeText = when {
+                    isDone || isCurrent -> Color.White
+                    activeStage != null -> Color(0xFF777777)
+                    else -> chip.badgeColor
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(badgeBg),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isDone) "✓" else chip.number.toString(),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = badgeText
+                        )
+                    }
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = chip.label,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                        color = when {
+                            isCurrent -> Color(0xFF1F1F1F)
+                            isDone -> AuroraGreen
+                            else -> Color(0xFF555555)
+                        }
+                    )
+                    if (idx < chips.lastIndex) {
+                        Text(
+                            text = "  →",
+                            fontSize = 11.sp,
+                            color = Color(0xFFBBBBCC)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun FrontCameraPreview(
+    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    analysisExecutor: java.util.concurrent.ExecutorService,
+    landmarkerBundle: FaceLandmarkerHelper.LiveLandmarker?,
+    liveBitmapRef: AtomicReference<Bitmap?>,
+    lastFrameTsRef: AtomicLong,
+    onCameraReady: (Camera) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    DisposableEffect(Unit) {
+        val future = ProcessCameraProvider.getInstance(context)
+        onDispose {
+            runCatching { future.get().unbindAll() }
+        }
+    }
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            val previewView = PreviewView(ctx).apply {
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+            }
+            val future = ProcessCameraProvider.getInstance(ctx)
+            future.addListener({
+                val provider = future.get()
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+                val resSelector = ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            Size(640, 480),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                        )
+                    ).build()
+
+                val analysis = ImageAnalysis.Builder()
+                    .setResolutionSelector(resSelector)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .build()
+
+                analysis.setAnalyzer(analysisExecutor) { imageProxy ->
+                    try {
+                        val helper = landmarkerBundle ?: return@setAnalyzer
+                        val rawBmp = imageProxy.toBitmap()
+                        val upright = rotateAndMirror(
+                            rawBmp,
+                            imageProxy.imageInfo.rotationDegrees,
+                            mirrorX = true
+                        )
+                        liveBitmapRef.set(upright)
+                        val tsNow = SystemClock.uptimeMillis()
+                        val prevTs = lastFrameTsRef.get()
+                        val ts = if (tsNow > prevTs) tsNow else prevTs + 1L
+                        lastFrameTsRef.set(ts)
+                        helper.landmarker.detectAsync(
+                            BitmapImageBuilder(upright).build(),
+                            ts
+                        )
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+
+                provider.unbindAll()
+                val cam = provider.bindToLifecycle(
+                    lifecycleOwner,
+                    CameraSelector.DEFAULT_FRONT_CAMERA,
+                    preview,
+                    analysis
+                )
+                onCameraReady(cam)
+            }, ContextCompat.getMainExecutor(ctx))
+            previewView
+        }
+    )
+}
+
+@Composable
+private fun CaptureReferenceScreen(
+    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    analysisExecutor: java.util.concurrent.ExecutorService,
+    landmarkerBundle: FaceLandmarkerHelper.LiveLandmarker?,
+    liveBitmapRef: AtomicReference<Bitmap?>,
+    lastFrameTsRef: AtomicLong,
+    liveFaceCount: Int,
+    livePrompt: String,
+    onCameraReady: (Camera) -> Unit,
+    onCapture: () -> Unit,
+    onBack: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFFF5F5F7))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "‹ Kembali",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = AuroraOrange,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            )
+            Text(
+                "Foto Acuan Langsung",
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF1F1F1F)
+            )
+            Spacer(Modifier.width(64.dp))
+        }
+
+        Spacer(Modifier.height(28.dp))
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.78f)
+                .aspectRatio(1f)
+                .border(5.dp, if (liveFaceCount == 1) AuroraGreen else AuroraOrange, CircleShape)
+                .padding(8.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF1A1A1A))
+        ) {
+            FrontCameraPreview(
+                lifecycleOwner = lifecycleOwner,
+                analysisExecutor = analysisExecutor,
+                landmarkerBundle = landmarkerBundle,
+                liveBitmapRef = liveBitmapRef,
+                lastFrameTsRef = lastFrameTsRef,
+                onCameraReady = onCameraReady,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = Color.White,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = livePrompt,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (liveFaceCount == 1) AuroraGreen else Color(0xFF444444),
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(14.dp)
+            )
+        }
+
+        Spacer(Modifier.weight(1f))
+
+        Button(
+            onClick = onCapture,
+            enabled = liveFaceCount == 1,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = AuroraOrange,
+                disabledContainerColor = Color(0xFFFFC1B3)
+            ),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+        ) {
+            Text("Ambil Foto Acuan", fontSize = 15.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun VerifyScreen(
+    lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    analysisExecutor: java.util.concurrent.ExecutorService,
+    landmarkerBundle: FaceLandmarkerHelper.LiveLandmarker?,
+    liveBitmapRef: AtomicReference<Bitmap?>,
+    lastFrameTsRef: AtomicLong,
+    config: VerificationConfig,
+    stage: VerifyStage,
+    flashIdx: Int,
+    actionIndex: Int,
+    actionProgress: Float,
+    actionStatus: String,
+    actionTimeLeftSec: Int,
+    actionCelebration: Boolean,
+    recheckTimeLeftSec: Int,
+    liveFaceCount: Int,
+    liveSkinY: Float,
+    liveSimilarityPct: Int?,
+    liveCosine: Float?,
+    livePrompt: String,
+    onCameraReady: (Camera) -> Unit,
+    onCancel: () -> Unit
+) {
+    val currentFlash = if (stage == VerifyStage.RGB_FLASH) FLASH_STEPS[flashIdx] else null
+    val pageBg = currentFlash?.color ?: Color(0xFFF5F5F7)
     val textPrimary = if (currentFlash?.darkText == false) Color.White else Color(0xFF1F1F1F)
     val textMuted = if (currentFlash?.darkText == false) Color(0xDDFFFFFF) else Color(0xFF666666)
-    val lightProf = FaceMath.getLightProfile(if (skinY > 0f) skinY else 120f)
+    val chips = buildPipelineChips(config.flashEnabled, config.recheckEnabled, config.queue.size)
+    val currentAction = config.queue.getOrNull(actionIndex)
+
+    val ringColor = when {
+        stage == VerifyStage.RGB_FLASH -> Color.White
+        actionCelebration -> AuroraGreen
+        liveFaceCount == 1 && (stage == VerifyStage.ACTION) -> AuroraOrange
+        liveFaceCount == 1 && liveCosine != null && liveCosine >= config.sensitivity.minCosine -> AuroraGreen
+        else -> AuroraOrange
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(pageBg)
             .statusBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text(
-            text = "Aurora Face Match Native",
-            fontSize = 19.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = textPrimary
-        )
-        Text(
-            text = if (isFlashing) {
-                "Flash " + (currentFlash?.label ?: "") + " • AE/AWB Terkunci • Layar 100%"
-            } else {
-                aiStatus
-            },
-            fontSize = 12.sp,
-            color = textMuted,
-            textAlign = TextAlign.Center,
-            modifier = Modifier.padding(top = 4.dp, bottom = 14.dp)
-        )
-
-        val ringColor = when {
-            isFlashing -> Color.White
-            isMatch == true -> Color(0xFF1DB954)
-            isMatch == false -> Color(0xFFE53935)
-            faceCount == 1 -> Color(0xFF1DB954)
-            else -> Color(0xFFEE4D2D)
-        }
-
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.72f)
-                .aspectRatio(1f)
-                .border(5.dp, ringColor, CircleShape)
-                .padding(8.dp)
-                .clip(CircleShape)
-                .background(Color(0xFF1A1A1A)),
-            contentAlignment = Alignment.Center
-        ) {
-            if (hasCameraPermission) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        val previewView = PreviewView(ctx).apply {
-                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                        }
-                        val future = ProcessCameraProvider.getInstance(ctx)
-                        future.addListener({
-                            val provider = future.get()
-                            val preview = Preview.Builder().build().also {
-                                it.surfaceProvider = previewView.surfaceProvider
-                            }
-                            val resSelector = ResolutionSelector.Builder()
-                                .setResolutionStrategy(
-                                    ResolutionStrategy(
-                                        Size(640, 480),
-                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-                                    )
-                                ).build()
-
-                            val analysis = ImageAnalysis.Builder()
-                                .setResolutionSelector(resSelector)
-                                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                                .build()
-
-                            analysis.setAnalyzer(analysisExecutor) { imageProxy ->
-                                try {
-                                    val helper = landmarkerBundle ?: return@setAnalyzer
-                                    val rawBmp = imageProxy.toBitmap()
-                                    val upright = rotateAndMirror(
-                                        rawBmp,
-                                        imageProxy.imageInfo.rotationDegrees,
-                                        mirrorX = true
-                                    )
-                                    liveBitmapRef.set(upright)
-                                    val tsNow = SystemClock.uptimeMillis()
-                                    val prevTs = lastFrameTsRef.get()
-                                    val ts = if (tsNow > prevTs) tsNow else prevTs + 1L
-                                    lastFrameTsRef.set(ts)
-                                    helper.landmarker.detectAsync(
-                                        BitmapImageBuilder(upright).build(),
-                                        ts
-                                    )
-                                } finally {
-                                    imageProxy.close()
-                                }
-                            }
-
-                            provider.unbindAll()
-                            activeCamera = provider.bindToLifecycle(
-                                lifecycleOwner,
-                                CameraSelector.DEFAULT_FRONT_CAMERA,
-                                preview,
-                                analysis
-                            )
-                        }, ContextCompat.getMainExecutor(ctx))
-                        previewView
-                    }
-                )
-            } else {
-                Text(
-                    text = "Izin kamera diperlukan",
-                    color = Color.White,
-                    fontSize = 13.sp,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(16.dp)
-                )
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        if (!hasCameraPermission) {
-            Button(
-                onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEE4D2D)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text("Izinkan Kamera Depan")
-            }
-            Spacer(Modifier.height(12.dp))
-        }
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    "Telemetri Native Live",
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 13.sp,
-                    color = Color(0xFF1F1F1F)
-                )
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Wajah terdeteksi", fontSize = 12.sp, color = Color(0xFF666666))
-                    Text(faceCount.toString() + " (" + delegateText + ")", fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Cahaya Kulit (Y)", fontSize = 12.sp, color = Color(0xFF666666))
-                    Text(
-                        skinY.toInt().toString() + " • " + lightProf.label,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("RGB ROI (Dahi+Pipi)", fontSize = 12.sp, color = Color(0xFF666666))
-                    Text(rgbText, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Kemiripan 1:1", fontSize = 12.sp, color = Color(0xFF666666))
-                    Text(
-                        similarityText,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        color = when (isMatch) {
-                            true -> Color(0xFF1DB954)
-                            false -> Color(0xFFE53935)
-                            null -> Color(0xFF1F1F1F)
-                        }
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
-            shape = RoundedCornerShape(18.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Foto Acuan (Galeri)", fontWeight = FontWeight.Bold, fontSize = 13.sp)
-                Text(refStatus, fontSize = 12.sp, color = Color(0xFF666666))
-                OutlinedButton(
-                    onClick = {
-                        galleryLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = embedderReady
-                ) {
-                    Text("Pilih Foto Acuan dari Galeri")
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Button(
-            onClick = {
-                if (isFlashing) return@Button
-                scope.launch {
-                    isFlashing = true
-                    isFlashingRef.set(true)
-                    val base = latestRgbRef.get()
-                    brightnessGuard?.boostToMax()
-                    activeCamera?.setRgbFlashLock(true)
-                    delay(200)
-                    try {
-                        val deltas = mutableListOf<String>()
-                        for (i in FLASH_STEPS.indices) {
-                            flashIdx = i
-                            delay(600)
-                            val cur = latestRgbRef.get()
-                            val dr = (cur.r - base.r).toInt()
-                            val dg = (cur.g - base.g).toInt()
-                            val db = (cur.b - base.b).toInt()
-                            deltas += FLASH_STEPS[i].label + ": Δ(" + dr + "," + dg + "," + db + ")"
-                        }
-                        flashLog = deltas.joinToString("\n")
-                    } finally {
-                        activeCamera?.setRgbFlashLock(false)
-                        brightnessGuard?.restore()
-                        isFlashingRef.set(false)
-                        isFlashing = false
-                    }
-                }
-            },
-            enabled = !isFlashing && activeCamera != null,
-            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEE4D2D)),
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(48.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(
-                if (isFlashing) "Sedang Flash RGB..." else "Tes Flash RGB Aurora (AE/AWB Lock)",
-                fontWeight = FontWeight.Bold
+                "✕ Batal",
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (currentFlash?.darkText == false) Color.White else AuroraOrange,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onCancel)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            )
+            Text(
+                when (stage) {
+                    VerifyStage.FACE_MATCH -> "Cek & Cocokkan Wajah"
+                    VerifyStage.RGB_FLASH -> "Flash RGB • ${currentFlash?.label ?: ""}"
+                    VerifyStage.ACTION -> "Aksi ${actionIndex + 1}/${config.queue.size}"
+                    VerifyStage.RECHECK -> "Cek Ulang Anti-Tukar"
+                },
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                color = textPrimary
+            )
+            Text(
+                when (stage) {
+                    VerifyStage.ACTION -> "${actionTimeLeftSec}s"
+                    VerifyStage.RECHECK -> "${recheckTimeLeftSec}s"
+                    else -> ""
+                },
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                color = textMuted,
+                modifier = Modifier.width(42.dp),
+                textAlign = TextAlign.End
             )
         }
 
         Spacer(Modifier.height(10.dp))
 
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
-            shape = RoundedCornerShape(16.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
+        if (stage != VerifyStage.RGB_FLASH) {
+            PipelineBar(chips = chips, activeStage = stage)
+            Spacer(Modifier.height(16.dp))
+        } else {
+            Spacer(Modifier.height(12.dp))
             Text(
-                text = flashLog,
-                fontSize = 11.5.sp,
-                color = Color(0xFF333333),
-                modifier = Modifier.padding(12.dp)
+                "AE/AWB terkunci • Layar 100% • Tahan wajah di tengah",
+                fontSize = 12.sp,
+                color = textMuted,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(18.dp))
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth(0.74f)
+                .aspectRatio(1f)
+                .border(6.dp, ringColor, CircleShape)
+                .padding(8.dp)
+                .clip(CircleShape)
+                .background(Color(0xFF1A1A1A))
+        ) {
+            FrontCameraPreview(
+                lifecycleOwner = lifecycleOwner,
+                analysisExecutor = analysisExecutor,
+                landmarkerBundle = landmarkerBundle,
+                liveBitmapRef = liveBitmapRef,
+                lastFrameTsRef = lastFrameTsRef,
+                onCameraReady = onCameraReady,
+                modifier = Modifier.fillMaxSize()
             )
         }
 
-        Spacer(Modifier.size(20.dp))
+        Spacer(Modifier.height(18.dp))
+
+        if (stage == VerifyStage.ACTION && currentAction != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    FaceActionIcon(action = currentAction, modifier = Modifier.size(64.dp))
+                    Text(
+                        currentAction.title,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = if (actionCelebration) AuroraGreen else Color(0xFF1F1F1F)
+                    )
+                    Text(
+                        actionStatus.ifBlank { currentAction.instruction },
+                        fontSize = 13.sp,
+                        color = Color(0xFF555555),
+                        textAlign = TextAlign.Center
+                    )
+                    LinearProgressIndicator(
+                        progress = { actionProgress },
+                        color = if (actionCelebration) AuroraGreen else AuroraOrange,
+                        trackColor = Color(0xFFEEEEF2),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
+            }
+        } else {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = 0.94f)),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = if (stage == VerifyStage.RGB_FLASH) {
+                            "Memindai pantulan warna ${currentFlash?.label ?: ""}..."
+                        } else {
+                            livePrompt
+                        },
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color(0xFF1F1F1F),
+                        textAlign = TextAlign.Center
+                    )
+                    if (liveSimilarityPct != null && liveCosine != null) {
+                        Text(
+                            text = "Kemiripan: ${liveSimilarityPct}% (cos=${FaceMath.formatCosine(liveCosine)}) • Target ${config.sensitivity.minPercent}%",
+                            fontSize = 12.sp,
+                            color = if (liveCosine >= config.sensitivity.minCosine) AuroraGreen else Color(0xFF666666)
+                        )
+                    }
+                    Text(
+                        text = "Cahaya kulit (Y): ${liveSkinY.toInt()} • ${FaceMath.getLightProfile(if (liveSkinY > 0f) liveSkinY else 120f).label}",
+                        fontSize = 11.5.sp,
+                        color = Color(0xFF777777)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ResultScreen(
+    config: VerificationConfig,
+    initialMatchPct: Int?,
+    initialMatchCos: Float?,
+    flashRecords: List<FlashStepRecord>,
+    sessionLightLabel: String,
+    actionRecords: List<ActionStepRecord>,
+    recheckPassed: Boolean?,
+    recheckPct: Int?,
+    recheckCos: Float?,
+    onRetry: () -> Unit,
+    onBackSetup: () -> Unit
+) {
+    val allActionsPassed = actionRecords.size == config.queue.size && actionRecords.all { it.passed }
+    val recheckOk = !config.recheckEnabled || recheckPassed == true
+    val overallPassed = initialMatchPct != null && allActionsPassed && recheckOk
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFFF5F5F7))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Card(
+            colors = CardDefaults.cardColors(containerColor = if (overallPassed) AuroraGreenBg else Color(0xFFFFF1F0)),
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(1.5.dp, if (overallPassed) AuroraGreen else Color(0xFFE53935)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    if (overallPassed) "VERIFIKASI BERHASIL" else "VERIFIKASI GAGAL",
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = if (overallPassed) AuroraGreen else Color(0xFFD32F2F)
+                )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (overallPassed) {
+                        "Semua tahapan wajah cocok & liveness lolos."
+                    } else {
+                        "Ada tahap verifikasi yang belum terpenuhi. Silakan ulangi."
+                    },
+                    fontSize = 12.5.sp,
+                    color = Color(0xFF444444),
+                    textAlign = TextAlign.Center
+                )
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.White),
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text("Ringkasan Hasil", fontSize = 14.sp, fontWeight = FontWeight.Bold)
+
+                ResultRow(
+                    label = "Cek & Cocok Awal",
+                    value = if (initialMatchPct != null && initialMatchCos != null) {
+                        "${initialMatchPct}% (cos=${FaceMath.formatCosine(initialMatchCos)})"
+                    } else {
+                        "Tidak selesai"
+                    },
+                    ok = initialMatchPct != null
+                )
+
+                if (config.flashEnabled) {
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        ResultRow(
+                            label = "Flash RGB Aurora ($sessionLightLabel)",
+                            value = if (flashRecords.size == FLASH_STEPS.size) "Selesai" else "Terhenti",
+                            ok = flashRecords.size == FLASH_STEPS.size
+                        )
+                        if (flashRecords.isNotEmpty()) {
+                            Text(
+                                flashRecords.joinToString(" • ") {
+                                    "${it.label}: Δ(${it.dr},${it.dg},${it.db})"
+                                },
+                                fontSize = 11.sp,
+                                color = Color(0xFF666666)
+                            )
+                        }
+                    }
+                }
+
+                Text("Tantangan Aksi", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF333333))
+                actionRecords.forEach { rec ->
+                    val sec = ((rec.durationMs / 100L) / 10f).toString()
+                    ResultRow(
+                        label = rec.action.title,
+                        value = if (rec.passed) "✓ Lulus (${sec}s)" else "✗ Timeout (${sec}s)",
+                        ok = rec.passed
+                    )
+                }
+
+                if (config.recheckEnabled) {
+                    ResultRow(
+                        label = "Cek Ulang Anti-Tukar",
+                        value = when {
+                            recheckPassed == true && recheckPct != null && recheckCos != null ->
+                                "${recheckPct}% (cos=${FaceMath.formatCosine(recheckCos)})"
+                            recheckPct != null && recheckCos != null ->
+                                "Gagal ${recheckPct}% (cos=${FaceMath.formatCosine(recheckCos)})"
+                            else -> "Timeout / Tidak cocok"
+                        },
+                        ok = recheckPassed == true
+                    )
+                }
+            }
+        }
+
+        Button(
+            onClick = onRetry,
+            colors = ButtonDefaults.buttonColors(containerColor = AuroraOrange),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Text("Ulangi Verifikasi", fontWeight = FontWeight.Bold, color = Color.White)
+        }
+
+        OutlinedButton(
+            onClick = onBackSetup,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, Color(0xFFDCDCE2)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+        ) {
+            Text("Kembali ke Pengaturan", fontWeight = FontWeight.SemiBold, color = Color(0xFF222222))
+        }
+    }
+}
+
+@Composable
+private fun ResultRow(label: String, value: String, ok: Boolean) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, fontSize = 12.sp, color = Color(0xFF555555))
+        Text(
+            value,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (ok) AuroraGreen else Color(0xFFD32F2F)
+        )
     }
 }
