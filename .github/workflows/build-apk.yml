@@ -40,18 +40,19 @@ jobs:
           cache-provider: basic
           validate-wrappers: false
 
-      - name: 5b. Cek & perbaiki otomatis baris 238 MainActivity
+     - name: 5b. Cek & perbaiki otomatis MainActivity
         run: |
           FILE="app/src/main/java/com/aurora/facematch/MainActivity.kt"
-          echo "=== ISI SEBELUM (baris 225-250) ==="
-          nl -ba "$FILE" | sed -n '225,250p'
-          REPL='similarityText = pct.toString() + "% (cos=" + '
-          REPL+='kotlin.math.round(sim * 100f).toInt().let { '
-          REPL+='(if (it < 0) "-" else "") + (kotlin.math.abs(it) / 100) + "." + '
-          REPL+='((kotlin.math.abs(it) % 100) + 100).toString().substring(1) } + ")"'
+          echo "=== CARI BARIS TARGET ==="
+          grep -nE "similarityText|isMatch|raw\.copy|\.format" "$FILE" || true
+          echo "=== ISI SEBELUM (baris 245-265) ==="
+          nl -ba "$FILE" | sed -n '245,265p'
+          REPL='similarityText = pct.toString() + "% (cos=" + kotlin.math.round(sim * 100f).toInt().let { (if (it < 0) "-" else "") + (kotlin.math.abs(it) / 100) + "." + ((kotlin.math.abs(it) % 100) + 100).toString().substring(1) } + ")"'
           sed -i "s|similarityText.*\.format.*|$REPL|" "$FILE"
-          echo "=== ISI SESUDAH (baris 234-246) ==="
-          nl -ba "$FILE" | sed -n '234,246p'
+          sed -i 's|return raw.copy(Bitmap.Config.ARGB_8888, false)[[:space:]]*$|return raw.copy(Bitmap.Config.ARGB_8888, false) ?: error("Gagal salin")|' "$FILE"
+          echo "=== ISI SESUDAH (baris 245-265) ==="
+          nl -ba "$FILE" | sed -n '245,265p'
+
 
       - name: 6. Compile menjadi APK Debug
         run: gradle assembleDebug --no-daemon
