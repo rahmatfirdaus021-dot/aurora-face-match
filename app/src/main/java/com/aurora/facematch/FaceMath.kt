@@ -19,7 +19,62 @@ data class RgbSample(
     val y: Float
 )
 
+enum class Sensitivity(
+    val label: String,
+    val minCosine: Float,
+    val minPercent: Int
+) {
+    KETAT("Ketat", 0.70f, 80),
+    SEDANG("Sedang", 0.60f, 70),
+    LONGGAR("Longgar", 0.50f, 54);
+
+    val ruleLabel: String
+        get() = "Min. $minPercent% (cos ≥ ${FaceMath.formatCosine(minCosine)})"
+}
+
+enum class ChallengeMode(val label: String) {
+    RANDOM("Tes Acak"),
+    CUSTOM("Pilih Aksi")
+}
+
+enum class LivenessAction(
+    val title: String,
+    val instruction: String
+) {
+    TURN_RIGHT("Putar Kanan", "Putar kepala perlahan ke kanan"),
+    TURN_LEFT("Putar Kiri", "Putar kepala perlahan ke kiri"),
+    BLINK("Kedip", "Kedipkan kedua mata dengan jelas"),
+    LOOK_LEFT("Lirik Kiri", "Lirikkan kedua mata ke arah kiri"),
+    LOOK_RIGHT("Lirik Kanan", "Lirikkan kedua mata ke arah kanan"),
+    NOD("Angguk", "Anggukkan kepala naik-turun"),
+    RAISE_BROW("Angkat Alis", "Angkat kedua alis ke atas"),
+    OPEN_MOUTH("Buka Mulut", "Buka mulut lebar selama sesaat")
+}
+
+data class FlashStepRecord(
+    val label: String,
+    val dr: Int,
+    val dg: Int,
+    val db: Int
+)
+
+data class ActionStepRecord(
+    val action: LivenessAction,
+    val passed: Boolean,
+    val durationMs: Long
+)
+
 object FaceMath {
+    fun formatCosine(value: Float): String {
+        if (value.isNaN() || value.isInfinite()) return "0.00"
+        val scaled = kotlin.math.round(value * 100f).toInt()
+        val sign = if (scaled < 0) "-" else ""
+        val absVal = kotlin.math.abs(scaled)
+        val whole = absVal / 100
+        val frac = (absVal % 100).toString().padStart(2, '0')
+        return sign + whole + "." + frac
+    }
+
     fun getLightProfile(y: Float): LightProfile = when {
         y < 85f -> LightProfile("night", "Malam / Redup", 5.5f)
         y > 160f -> LightProfile("day", "Siang / Terang", 1.8f)
