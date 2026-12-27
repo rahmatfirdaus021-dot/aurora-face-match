@@ -40,27 +40,47 @@ jobs:
           cache-provider: basic
           validate-wrappers: false
 
-      - name: 5b. Cek baris 234-246 MainActivity (detail kolom 42)
+      - name: 5b. Auto-patch baris 238 & cek semua file Kotlin
         run: |
           python3 - <<'PY'
+          import os
           path = "app/src/main/java/com/aurora/facematch/MainActivity.kt"
-          with open(path, "r", encoding="utf-8", errors="replace") as f:
-              lines = f.read().splitlines()
-          print(f"TOTAL_LINES={len(lines)}")
-          print("HAS_FORMAT_COSINE=" + str(any("fun formatCosine" in l for l in lines)))
-          for idx, l in enumerate(lines, 1):
-              if "isMatch" in l or "similarityText" in l:
-                  print(f"HIT {idx}|{l}")
-          print("--- LINES 234-246 ---")
-          for i in range(233, min(246, len(lines))):
-              line = lines[i]
-              print(f"{i+1:3d}|{line}")
-              if i+1 in (238, 239):
-                  print("   |" + " " * 41 + "^(42)")
-              if any(ord(c) < 32 or ord(c) > 126 for c in line):
-                  print(f"   |REPR={line!r}")
-          PY
+          with open(path, "r", encoding="utf-8") as f:
+              lines = f.read().splitlines(True)
 
+          out = []
+          patched = 0
+          for line in lines:
+              if "similarityText" in line and '"%.2f".format(sim)' in line:
+                  indent = line[:len(line) - len(line.lstrip())]
+                  new_lines = [
+                      "val cosCenti = kotlin.math.round(sim * 100f).toInt()",
+                      'val cosSign = if (cosCenti < 0) "-" else ""',
+                      "val cosAbs = kotlin.math.abs(cosCenti)",
+                      'val cosFrac = (cosAbs % 100).toString().padStart(2, "0"[0])',
+                      'similarityText = pct.toString() + "% (cos=" + cosSign + (cosAbs / 100) + "." + cosFrac + ")"',
+                  ]
+                  for nl in new_lines:
+                      out.append(indent + nl + "\n")
+                  patched += 1
+              else:
+                  out.append(line)
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.writelines(out)
+
+          print(f"PATCHED={patched}, BEFORE={len(lines)}, AFTER={len(out)}")
+          for root, _, files in os.walk("app/src"):
+              for fn in sorted(files):
+                  if fn.endswith(".kt"):
+                      p = os.path.join(root, fn)
+                      with open(p, "r", encoding="utf-8") as f:
+                          c = f.read()
+                      print(f"KT {p} lines={len(c.splitlines())} braces={c.count('{')}/{c.count('}')} parens={c.count('(')}/{c.count(')')} quotes={c.count(chr(34))}")
+          print("--- LINES 234-246 AFTER PATCH ---")
+          for i in range(233, min(246, len(out))):
+              print(f"{i+1:3d}|{out[i].rstrip()}")
+          PY
 
       - name: 6. Compile menjadi APK Debug
         run: gradle assembleDebug --no-daemon
