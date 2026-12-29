@@ -13,6 +13,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -30,6 +32,9 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -72,6 +77,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -113,8 +119,25 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class AppScreen { SETUP, CAPTURE_REF, VERIFY, RESULT }
+private enum class AppScreen { SETUP, CAPTURE_REF, VERIFY, RESULT, HISTORY }
 private enum class VerifyStage { FACE_MATCH, RGB_FLASH, ACTION, RECHECK }
+
+private fun triggerHaptic(context: Context, durationMs: Long = 35L, amplitude: Int = 120) {
+    runCatching {
+        val vibrator = ContextCompat.getSystemService(context, Vibrator::class.java) ?: return
+        if (!vibrator.hasVibrator()) return
+        val effect = VibrationEffect.createOneShot(durationMs, amplitude.coerceIn(1, 255))
+        vibrator.vibrate(effect)
+    }
+}
+
+private fun triggerHapticPattern(context: Context, timings: LongArray) {
+    runCatching {
+        val vibrator = ContextCompat.getSystemService(context, Vibrator::class.java) ?: return
+        if (!vibrator.hasVibrator()) return
+        vibrator.vibrate(VibrationEffect.createWaveform(timings, -1))
+    }
+}
 
 private data class FlashColorStep(
     val label: String,
@@ -306,6 +329,12 @@ private fun AuroraFaceMatchApp() {
     var recheckPct by remember { mutableStateOf<Int?>(null) }
     var recheckCos by remember { mutableStateOf<Float?>(null) }
     var sessionLightLabel by remember { mutableStateOf("-") }
+    var sessionLightProfile by remember { mutableStateOf(FaceMath.getLightProfile(120f)) }
+    var flashVerdict by remember { mutableStateOf<FlashAntiSpoofVerdict?>(null) }
+    var sessionTimestampMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    var lastHistoryEntry by remember { mutableStateOf<VerificationHistoryEntry?>(null) }
+    var historyEntries by remember { mutableStateOf(VerificationHistoryStore.load(context)) }
+    var returnToResultFromHistory by remember { mutableStateOf(false) }
 
     // Referensi lintas-thread
     val screenRef = remember { AtomicReference(AppScreen.SETUP) }
@@ -331,6 +360,58 @@ private fun AuroraFaceMatchApp() {
     fun finishSession() {
         brightnessGuard?.restore()
         runCatching { activeCamera?.setRgbFlashLock(false) }
+
+        val nowMs = System.currentTimeMillis()
+        sessionTimestampMs = nowMs
+        val cfg = configRef.get()
+        val computedFlashVerdict = if (cfg.flashEnabled) {
+            FaceMath.evaluateFlashVerdict(flashRecords.toList(), sessionLightProfile, FLASH_STEPS.size)
+        } else {
+            null
+        }
+        flashVerdict = computedFlashVerdict
+
+        val allActionsPassed = actionRecords.size == cfg.queue.size && actionRecords.all { it.passed }
+        val flashOk = !cfg.flashEnabled || computedFlashVerdict?.passed == true
+        val recheckOk = !cfg.recheckEnabled || recheckPassed == true
+        val overallPassed = initialMatchPct != null && flashOk && allActionsPassed && recheckOk
+
+        val entry = VerificationHistoryEntry(
+            id = nowMs,
+            timestampMs = nowMs,
+            overallPassed = overallPassed,
+            sensitivityLabel = cfg.sensitivity.label,
+            lightLabel = sessionLightLabel,
+            initialPct = initialMatchPct ?: 0,
+            initialCos = initialMatchCos ?: 0f,
+            flashEnabled = cfg.flashEnabled,
+            flashPassed = computedFlashVerdict?.passed ?: true,
+            flashStepsPassed = computedFlashVerdict?.passedSteps ?: 0,
+            flashTotalSteps = if (cfg.flashEnabled) FLASH_STEPS.size else 0,
+            flashAvgScore = computedFlashVerdict?.avgScore ?: 0f,
+            flashSummary = computedFlashVerdict?.summary ?: "Nonaktif",
+            flashDeltaLog = flashRecords.joinToString("; ") {
+                "${it.label}:${if (it.passed) "OK" else "LOW"}(${it.dr},${it.dg},${it.db})"
+            },
+            actionsPassed = actionRecords.count { it.passed },
+            actionsTotal = cfg.queue.size,
+            actionsSummary = actionRecords.joinToString("; ") { rec ->
+                val sec = ((rec.durationMs / 100L) / 10f).toString()
+                "${rec.action.title}:${if (rec.passed) "OK" else "FAIL"}(${sec}s)"
+            },
+            recheckEnabled = cfg.recheckEnabled,
+            recheckPassed = recheckPassed == true,
+            recheckPct = recheckPct ?: -1,
+            recheckCos = recheckCos ?: 0f
+        )
+        lastHistoryEntry = entry
+        historyEntries = VerificationHistoryStore.append(context, entry)
+
+        if (overallPassed) {
+            triggerHapticPattern(context, longArrayOf(0L, 45L, 70L, 85L))
+        } else {
+            triggerHapticPattern(context, longArrayOf(0L, 120L, 60L, 120L))
+        }
         screen = AppScreen.RESULT
     }
 
@@ -383,6 +464,7 @@ private fun AuroraFaceMatchApp() {
         configRef.set(verifyConfig)
         initialMatchPct = null
         initialMatchCos = null
+        flashVerdict = null
         flashRecords.clear()
         actionRecords.clear()
         recheckPassed = null
@@ -515,9 +597,12 @@ private fun AuroraFaceMatchApp() {
                                 if (shouldAdvance && stageRef.get() == VerifyStage.FACE_MATCH) {
                                     initialMatchPct = liveSimilarityPct
                                     initialMatchCos = liveCosine
-                                    sessionLightLabel = FaceMath.getLightProfile(
+                                    val prof = FaceMath.getLightProfile(
                                         if (sample.y > 0f) sample.y else 120f
-                                    ).label
+                                    )
+                                    sessionLightProfile = prof
+                                    sessionLightLabel = prof.label
+                                    triggerHaptic(context, durationMs = 40L, amplitude = 130)
                                     if (cfg.flashEnabled) {
                                         verifyStage = VerifyStage.RGB_FLASH
                                     } else {
@@ -553,6 +638,7 @@ private fun AuroraFaceMatchApp() {
                                 actionStatus = upd.statusText
                                 if (upd.completed && stageRef.get() == VerifyStage.ACTION) {
                                     actionCelebration = true
+                                    triggerHaptic(context, durationMs = 45L, amplitude = 150)
                                     scope.launch {
                                         delay(420)
                                         if (screenRef.get() == AppScreen.VERIFY && stageRef.get() == VerifyStage.ACTION) {
@@ -650,6 +736,7 @@ private fun AuroraFaceMatchApp() {
         flashRecords.clear()
         brightnessGuard?.boostToMax()
         runCatching { activeCamera?.setRgbFlashLock(true) }
+        triggerHaptic(context, durationMs = 25L, amplitude = 90)
         delay(220)
         try {
             for (i in FLASH_STEPS.indices) {
@@ -657,11 +744,12 @@ private fun AuroraFaceMatchApp() {
                 delay(550)
                 val cur = latestRgbRef.get()
                 flashRecords.add(
-                    FlashStepRecord(
+                    FaceMath.evaluateFlashStep(
                         label = FLASH_STEPS[i].label,
                         dr = (cur.r - base.r).toInt(),
                         dg = (cur.g - base.g).toInt(),
-                        db = (cur.b - base.b).toInt()
+                        db = (cur.b - base.b).toInt(),
+                        profile = sessionLightProfile
                     )
                 )
             }
@@ -669,6 +757,7 @@ private fun AuroraFaceMatchApp() {
             runCatching { activeCamera?.setRgbFlashLock(false) }
             brightnessGuard?.restore()
         }
+        triggerHaptic(context, durationMs = 30L, amplitude = 110)
         if (screen == AppScreen.VERIFY && verifyStage == VerifyStage.RGB_FLASH) {
             val firstAct = verifyConfig.queue.first()
             actionIndexRef.set(0L)
@@ -814,6 +903,11 @@ private fun AuroraFaceMatchApp() {
                     livePrompt = "Arahkan 1 wajah menghadap ke depan"
                     openCameraScreen(AppScreen.CAPTURE_REF)
                 },
+                historyCount = historyEntries.size,
+                onOpenHistory = {
+                    returnToResultFromHistory = false
+                    screen = AppScreen.HISTORY
+                },
                 onStartVerify = { startVerification() }
             )
         }
@@ -831,6 +925,7 @@ private fun AuroraFaceMatchApp() {
                 onCapture = {
                     val snap = liveBitmapRef.get()?.let { it.copy(Bitmap.Config.ARGB_8888, false) }
                     if (snap != null) {
+                        triggerHaptic(context, durationMs = 40L, amplitude = 140)
                         screen = AppScreen.SETUP
                         applyReferenceBitmap(snap)
                     }
@@ -875,13 +970,33 @@ private fun AuroraFaceMatchApp() {
                 initialMatchPct = initialMatchPct,
                 initialMatchCos = initialMatchCos,
                 flashRecords = flashRecords,
+                flashVerdict = flashVerdict,
                 sessionLightLabel = sessionLightLabel,
+                sessionTimestampMs = sessionTimestampMs,
+                lastHistoryEntry = lastHistoryEntry,
                 actionRecords = actionRecords,
                 recheckPassed = recheckPassed,
                 recheckPct = recheckPct,
                 recheckCos = recheckCos,
+                onOpenHistory = {
+                    returnToResultFromHistory = true
+                    screen = AppScreen.HISTORY
+                },
                 onRetry = { startVerification() },
                 onBackSetup = { screen = AppScreen.SETUP }
+            )
+        }
+
+        AppScreen.HISTORY -> {
+            HistoryScreen(
+                entries = historyEntries,
+                onClearHistory = {
+                    VerificationHistoryStore.clear(context)
+                    historyEntries = emptyList()
+                },
+                onBack = {
+                    screen = if (returnToResultFromHistory) AppScreen.RESULT else AppScreen.SETUP
+                }
             )
         }
     }
@@ -913,6 +1028,8 @@ private fun SetupScreen(
     canStart: Boolean,
     onPickGallery: () -> Unit,
     onCaptureDirect: () -> Unit,
+    historyCount: Int,
+    onOpenHistory: () -> Unit,
     onStartVerify: () -> Unit
 ) {
     val actionCount = if (challengeMode == ChallengeMode.RANDOM) randomCount else selectedActions.size
@@ -1357,6 +1474,22 @@ private fun SetupScreen(
             )
         }
 
+        OutlinedButton(
+            onClick = onOpenHistory,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(1.dp, Color(0xFFDCDCE2)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+        ) {
+            Text(
+                text = if (historyCount > 0) "Riwayat Verifikasi ($historyCount)" else "Riwayat Verifikasi",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = Color(0xFF333333)
+            )
+        }
+
         Text(
             text = when {
                 !embedderReady -> aiStatus
@@ -1702,13 +1835,18 @@ private fun VerifyScreen(
     val chips = buildPipelineChips(config.flashEnabled, config.recheckEnabled, config.queue.size)
     val currentAction = config.queue.getOrNull(actionIndex)
 
-    val ringColor = when {
+    val targetRingColor = when {
         stage == VerifyStage.RGB_FLASH -> Color.White
         actionCelebration -> AuroraGreen
         liveFaceCount == 1 && (stage == VerifyStage.ACTION) -> AuroraOrange
         liveFaceCount == 1 && liveCosine != null && liveCosine >= config.sensitivity.minCosine -> AuroraGreen
         else -> AuroraOrange
     }
+    val ringColor by animateColorAsState(
+        targetValue = targetRingColor,
+        animationSpec = tween(durationMillis = 220),
+        label = "ringColor"
+    )
 
     Column(
         modifier = Modifier
@@ -1823,8 +1961,13 @@ private fun VerifyScreen(
                         color = Color(0xFF555555),
                         textAlign = TextAlign.Center
                     )
+                    val smoothProgress by animateFloatAsState(
+                        targetValue = actionProgress.coerceIn(0f, 1f),
+                        animationSpec = tween(durationMillis = 120),
+                        label = "actionProgress"
+                    )
                     LinearProgressIndicator(
-                        progress = { actionProgress },
+                        progress = { smoothProgress },
                         color = if (actionCelebration) AuroraGreen else AuroraOrange,
                         trackColor = Color(0xFFEEEEF2),
                         modifier = Modifier
@@ -1882,17 +2025,35 @@ private fun ResultScreen(
     initialMatchPct: Int?,
     initialMatchCos: Float?,
     flashRecords: List<FlashStepRecord>,
+    flashVerdict: FlashAntiSpoofVerdict?,
     sessionLightLabel: String,
+    sessionTimestampMs: Long,
+    lastHistoryEntry: VerificationHistoryEntry?,
     actionRecords: List<ActionStepRecord>,
     recheckPassed: Boolean?,
     recheckPct: Int?,
     recheckCos: Float?,
+    onOpenHistory: () -> Unit,
     onRetry: () -> Unit,
     onBackSetup: () -> Unit
 ) {
+    val context = LocalContext.current
+    var csvCopied by remember { mutableStateOf(false) }
+
     val allActionsPassed = actionRecords.size == config.queue.size && actionRecords.all { it.passed }
+    val flashOk = !config.flashEnabled || flashVerdict?.passed == true
     val recheckOk = !config.recheckEnabled || recheckPassed == true
-    val overallPassed = initialMatchPct != null && allActionsPassed && recheckOk
+    val overallPassed = initialMatchPct != null && flashOk && allActionsPassed && recheckOk
+
+    val accent = if (overallPassed) AuroraGreen else Color(0xFFD32F2F)
+    val accentBg = if (overallPassed) AuroraGreenBg else Color(0xFFFFF1F0)
+    val failReason = when {
+        initialMatchPct == null -> "Pencocokan wajah awal belum selesai."
+        config.flashEnabled && !flashOk -> flashVerdict?.summary ?: "Flash RGB anti-spoof belum lulus."
+        !allActionsPassed -> "Beberapa tantangan aksi belum selesai."
+        config.recheckEnabled && !recheckOk -> "Cek ulang anti-tukar wajah tidak cocok."
+        else -> "Semua tahapan wajah cocok, anti-spoof & liveness lolos."
+    }
 
     Column(
         modifier = Modifier
@@ -1904,10 +2065,11 @@ private fun ResultScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Header Verdict Card
         Card(
-            colors = CardDefaults.cardColors(containerColor = if (overallPassed) AuroraGreenBg else Color(0xFFFFF1F0)),
-            shape = RoundedCornerShape(18.dp),
-            border = BorderStroke(1.5.dp, if (overallPassed) AuroraGreen else Color(0xFFE53935)),
+            colors = CardDefaults.cardColors(containerColor = accentBg),
+            shape = RoundedCornerShape(20.dp),
+            border = BorderStroke(1.5.dp, accent),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -1916,26 +2078,130 @@ private fun ResultScreen(
                     .padding(18.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                Box(
+                    modifier = Modifier
+                        .size(54.dp)
+                        .clip(CircleShape)
+                        .background(accent),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (overallPassed) "✓" else "✕",
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = Color.White
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
                 Text(
                     if (overallPassed) "VERIFIKASI BERHASIL" else "VERIFIKASI GAGAL",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    color = if (overallPassed) AuroraGreen else Color(0xFFD32F2F)
+                    color = accent
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    if (overallPassed) {
-                        "Semua tahapan wajah cocok & liveness lolos."
-                    } else {
-                        "Ada tahap verifikasi yang belum terpenuhi. Silakan ulangi."
-                    },
+                    failReason,
                     fontSize = 12.5.sp,
                     color = Color(0xFF444444),
                     textAlign = TextAlign.Center
                 )
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InfoPill(VerificationHistoryStore.formatTimestamp(sessionTimestampMs))
+                    InfoPill(config.sensitivity.label)
+                    InfoPill(sessionLightLabel)
+                }
             }
         }
 
+        // 3-Column Quick Scorecard
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            MetricCard(
+                title = "Cocok Awal",
+                value = if (initialMatchPct != null) "${initialMatchPct}%" else "--",
+                ok = initialMatchPct != null,
+                modifier = Modifier.weight(1f)
+            )
+            MetricCard(
+                title = "Flash RGB",
+                value = if (!config.flashEnabled) "Off" else "${flashVerdict?.passedSteps ?: 0}/${FLASH_STEPS.size}",
+                ok = flashOk,
+                modifier = Modifier.weight(1f)
+            )
+            MetricCard(
+                title = "Aksi Lulus",
+                value = "${actionRecords.count { it.passed }}/${config.queue.size}",
+                ok = allActionsPassed,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // Detail Flash RGB Anti-Spoof
+        if (config.flashEnabled) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RainbowDotIcon(modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(7.dp))
+                            Text("Flash RGB Aurora", fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                        }
+                        Text(
+                            text = if (flashVerdict?.passed == true) "✓ Lulus" else "✕ Gagal",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = if (flashVerdict?.passed == true) AuroraGreen else Color(0xFFD32F2F)
+                        )
+                    }
+                    Text(
+                        text = flashVerdict?.summary ?: "Tidak ada data Flash RGB.",
+                        fontSize = 11.5.sp,
+                        color = Color(0xFF666666)
+                    )
+                    if (flashRecords.isNotEmpty()) {
+                        val rows = flashRecords.chunked(2)
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            rows.forEach { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    pair.forEach { rec ->
+                                        val swatch = FLASH_STEPS.firstOrNull { it.label == rec.label }?.color
+                                            ?: Color.Gray
+                                        FlashStepMiniCard(
+                                            record = rec,
+                                            swatch = swatch,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(Modifier.weight(1f))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Detail Tantangan Aksi & Cek Ulang
         Card(
             colors = CardDefaults.cardColors(containerColor = Color.White),
             shape = RoundedCornerShape(18.dp),
@@ -1943,58 +2209,28 @@ private fun ResultScreen(
         ) {
             Column(
                 modifier = Modifier.padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
-                Text("Ringkasan Hasil", fontSize = 14.sp, fontWeight = FontWeight.Bold)
-
-                ResultRow(
-                    label = "Cek & Cocok Awal",
-                    value = if (initialMatchPct != null && initialMatchCos != null) {
-                        "${initialMatchPct}% (cos=${FaceMath.formatCosine(initialMatchCos)})"
-                    } else {
-                        "Tidak selesai"
-                    },
-                    ok = initialMatchPct != null
-                )
-
-                if (config.flashEnabled) {
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        ResultRow(
-                            label = "Flash RGB Aurora ($sessionLightLabel)",
-                            value = if (flashRecords.size == FLASH_STEPS.size) "Selesai" else "Terhenti",
-                            ok = flashRecords.size == FLASH_STEPS.size
-                        )
-                        if (flashRecords.isNotEmpty()) {
-                            Text(
-                                flashRecords.joinToString(" • ") {
-                                    "${it.label}: Δ(${it.dr},${it.dg},${it.db})"
-                                },
-                                fontSize = 11.sp,
-                                color = Color(0xFF666666)
-                            )
-                        }
-                    }
-                }
-
-                Text("Tantangan Aksi", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = Color(0xFF333333))
+                Text("Detail Tantangan Aksi", fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
                 actionRecords.forEach { rec ->
                     val sec = ((rec.durationMs / 100L) / 10f).toString()
                     ResultRow(
                         label = rec.action.title,
-                        value = if (rec.passed) "✓ Lulus (${sec}s)" else "✗ Timeout (${sec}s)",
+                        value = if (rec.passed) "✓ Lulus (${sec}s)" else "✕ Timeout (${sec}s)",
                         ok = rec.passed
                     )
                 }
 
                 if (config.recheckEnabled) {
+                    Spacer(Modifier.height(2.dp))
                     ResultRow(
                         label = "Cek Ulang Anti-Tukar",
                         value = when {
                             recheckPassed == true && recheckPct != null && recheckCos != null ->
-                                "${recheckPct}% (cos=${FaceMath.formatCosine(recheckCos)})"
+                                "✓ ${recheckPct}% (cos=${FaceMath.formatCosine(recheckCos)})"
                             recheckPct != null && recheckCos != null ->
-                                "Gagal ${recheckPct}% (cos=${FaceMath.formatCosine(recheckCos)})"
-                            else -> "Timeout / Tidak cocok"
+                                "✕ ${recheckPct}% (cos=${FaceMath.formatCosine(recheckCos)})"
+                            else -> "✕ Timeout / Tidak cocok"
                         },
                         ok = recheckPassed == true
                     )
@@ -2013,15 +2249,337 @@ private fun ResultScreen(
             Text("Ulangi Verifikasi", fontWeight = FontWeight.Bold, color = Color.White)
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    val entry = lastHistoryEntry ?: return@OutlinedButton
+                    val csv = VerificationHistoryStore.toCsv(listOf(entry))
+                    csvCopied = VerificationHistoryStore.copyToClipboard(context, "Aurora CSV", csv)
+                },
+                enabled = lastHistoryEntry != null,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, Color(0xFFDCDCE2)),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            ) {
+                Text(
+                    if (csvCopied) "✓ CSV Disalin" else "Salin Log CSV",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (csvCopied) AuroraGreen else Color(0xFF222222)
+                )
+            }
+            OutlinedButton(
+                onClick = onOpenHistory,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, Color(0xFFDCDCE2)),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            ) {
+                Text(
+                    "Lihat Riwayat",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF222222)
+                )
+            }
+        }
+
         OutlinedButton(
             onClick = onBackSetup,
             shape = RoundedCornerShape(14.dp),
             border = BorderStroke(1.dp, Color(0xFFDCDCE2)),
             modifier = Modifier
                 .fillMaxWidth()
-                .height(48.dp)
+                .height(46.dp)
         ) {
             Text("Kembali ke Pengaturan", fontWeight = FontWeight.SemiBold, color = Color(0xFF222222))
+        }
+    }
+}
+
+@Composable
+private fun InfoPill(text: String) {
+    Surface(
+        color = Color.White.copy(alpha = 0.85f),
+        shape = RoundedCornerShape(20.dp),
+        border = BorderStroke(1.dp, Color(0xFFE0E0E5))
+    ) {
+        Text(
+            text = text,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color(0xFF444444),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun MetricCard(
+    title: String,
+    value: String,
+    ok: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp, horizontal = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.ExtraBold,
+                color = if (ok) AuroraGreen else Color(0xFFD32F2F)
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = title,
+                fontSize = 11.sp,
+                color = Color(0xFF666666)
+            )
+        }
+    }
+}
+
+@Composable
+private fun FlashStepMiniCard(
+    record: FlashStepRecord,
+    swatch: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = if (record.passed) AuroraGreenBg.copy(alpha = 0.65f) else Color(0xFFFFF5F5),
+        border = BorderStroke(
+            1.dp,
+            if (record.passed) AuroraGreen.copy(alpha = 0.45f) else Color(0xFFE53935).copy(alpha = 0.35f)
+        ),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(swatch)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(record.label, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222))
+                }
+                Text(
+                    text = if (record.passed) "✓" else "✕",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (record.passed) AuroraGreen else Color(0xFFD32F2F)
+                )
+            }
+            Text(
+                text = "Δ(${record.dr}, ${record.dg}, ${record.db})",
+                fontSize = 10.5.sp,
+                color = Color(0xFF555555)
+            )
+            Text(
+                text = "Skor ${FaceMath.formatOneDecimal(record.chromaScore)} / ≥${FaceMath.formatOneDecimal(record.threshold)}",
+                fontSize = 10.sp,
+                color = if (record.passed) AuroraGreen else Color(0xFFD32F2F)
+            )
+        }
+    }
+}
+
+@Composable
+private fun HistoryScreen(
+    entries: List<VerificationHistoryEntry>,
+    onClearHistory: () -> Unit,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    var csvCopied by remember { mutableStateOf(false) }
+    val passCount = entries.count { it.overallPassed }
+    val failCount = entries.size - passCount
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFFF5F5F7))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "‹ Kembali",
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = AuroraOrange,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            )
+            Text(
+                "Riwayat Verifikasi",
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF1F1F1F)
+            )
+            Spacer(Modifier.width(64.dp))
+        }
+
+        // Ringkasan Total / Lulus / Gagal
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            MetricCard(title = "Total", value = entries.size.toString(), ok = true, modifier = Modifier.weight(1f))
+            MetricCard(title = "Lulus", value = passCount.toString(), ok = true, modifier = Modifier.weight(1f))
+            MetricCard(title = "Gagal", value = failCount.toString(), ok = failCount == 0, modifier = Modifier.weight(1f))
+        }
+
+        if (entries.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = {
+                        val csv = VerificationHistoryStore.toCsv(entries)
+                        csvCopied = VerificationHistoryStore.copyToClipboard(context, "Aurora History CSV", csv)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AuroraOrange),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(44.dp)
+                ) {
+                    Text(
+                        if (csvCopied) "✓ CSV Disalin!" else "Salin Semua CSV",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White
+                    )
+                }
+                OutlinedButton(
+                    onClick = onClearHistory,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Color(0xFFE53935).copy(alpha = 0.5f)),
+                    modifier = Modifier.height(44.dp)
+                ) {
+                    Text(
+                        "Hapus",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color(0xFFD32F2F)
+                    )
+                }
+            }
+
+            entries.forEach { entry ->
+                HistoryEntryCard(entry = entry)
+            }
+        } else {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color.White),
+                shape = RoundedCornerShape(18.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Belum ada riwayat verifikasi tersimpan di perangkat ini.",
+                    fontSize = 13.sp,
+                    color = Color(0xFF666666),
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun HistoryEntryCard(entry: VerificationHistoryEntry) {
+    val badgeColor = if (entry.overallPassed) AuroraGreen else Color(0xFFD32F2F)
+    Card(
+        colors = CardDefaults.cardColors(containerColor = Color.White),
+        shape = RoundedCornerShape(16.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(13.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    VerificationHistoryStore.formatTimestamp(entry.timestampMs),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = Color(0xFF222222)
+                )
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = badgeColor.copy(alpha = 0.14f)
+                ) {
+                    Text(
+                        text = if (entry.overallPassed) "✓ LULUS" else "✕ GAGAL",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        color = badgeColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+            Text(
+                text = "Cocok ${entry.initialPct}% (${FaceMath.formatCosine(entry.initialCos)}) • ${entry.sensitivityLabel} • ${entry.lightLabel}",
+                fontSize = 11.5.sp,
+                color = Color(0xFF555555)
+            )
+            if (entry.flashEnabled) {
+                Text(
+                    text = "Flash RGB: ${entry.flashStepsPassed}/${entry.flashTotalSteps} warna • ${if (entry.flashPassed) "Lulus" else "Gagal"} (skor ${FaceMath.formatOneDecimal(entry.flashAvgScore)})",
+                    fontSize = 11.sp,
+                    color = if (entry.flashPassed) AuroraGreen else Color(0xFFD32F2F)
+                )
+            }
+            Text(
+                text = "Aksi ${entry.actionsPassed}/${entry.actionsTotal}: ${entry.actionsSummary}",
+                fontSize = 11.sp,
+                color = Color(0xFF666666),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

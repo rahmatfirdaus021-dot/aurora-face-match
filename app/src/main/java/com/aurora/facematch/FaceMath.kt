@@ -55,7 +55,21 @@ data class FlashStepRecord(
     val label: String,
     val dr: Int,
     val dg: Int,
-    val db: Int
+    val db: Int,
+    val expectedChannel: String = "",
+    val chromaScore: Float = 0f,
+    val threshold: Float = 0f,
+    val passed: Boolean = false,
+    val note: String = ""
+)
+
+data class FlashAntiSpoofVerdict(
+    val passed: Boolean,
+    val passedSteps: Int,
+    val totalSteps: Int,
+    val avgScore: Float,
+    val lightProfile: LightProfile,
+    val summary: String
 )
 
 data class ActionStepRecord(
@@ -75,10 +89,79 @@ object FaceMath {
         return sign + whole + "." + frac
     }
 
+    fun formatOneDecimal(value: Float): String {
+        if (value.isNaN() || value.isInfinite()) return "0.0"
+        val scaled = kotlin.math.round(value * 10f).toInt()
+        val sign = if (scaled < 0) "-" else ""
+        val absVal = kotlin.math.abs(scaled)
+        return sign + (absVal / 10) + "." + (absVal % 10)
+    }
+
     fun getLightProfile(y: Float): LightProfile = when {
         y < 85f -> LightProfile("night", "Malam / Redup", 5.5f)
         y > 160f -> LightProfile("day", "Siang / Terang", 1.8f)
         else -> LightProfile("indoor", "Indoor / Normal", 3.5f)
+    }
+
+    fun evaluateFlashStep(
+        label: String,
+        dr: Int,
+        dg: Int,
+        db: Int,
+        profile: LightProfile
+    ): FlashStepRecord {
+        val (channel, score) = when (label.lowercase()) {
+            "merah" -> "R" to (dr - 0.5f * (dg + db))
+            "lime" -> "R+G" to (0.5f * (dr + dg) - db)
+            "hijau" -> "G" to (dg - 0.5f * (dr + db))
+            "biru" -> "B" to (db - 0.5f * (dr + dg))
+            else -> "?" to 0f
+        }
+        val passed = score >= profile.chromaThresh
+        val note = when {
+            passed -> "Respons sesuai"
+            score > 0f -> "Pantulan lemah"
+            else -> "Tidak sesuai"
+        }
+        return FlashStepRecord(
+            label = label,
+            dr = dr,
+            dg = dg,
+            db = db,
+            expectedChannel = channel,
+            chromaScore = score,
+            threshold = profile.chromaThresh,
+            passed = passed,
+            note = note
+        )
+    }
+
+    fun evaluateFlashVerdict(
+        records: List<FlashStepRecord>,
+        profile: LightProfile,
+        expectedTotal: Int = 4
+    ): FlashAntiSpoofVerdict {
+        val passedSteps = records.count { it.passed }
+        val avgScore = if (records.isNotEmpty()) {
+            records.map { it.chromaScore }.average().toFloat()
+        } else {
+            0f
+        }
+        val requiredPasses = (expectedTotal - 1).coerceAtLeast(1)
+        val passed = records.size == expectedTotal && passedSteps >= requiredPasses
+        val summary = when {
+            records.size < expectedTotal -> "Pemindaian Flash terhenti (${records.size}/$expectedTotal warna)"
+            passed -> "Lulus anti-spoof ($passedSteps/$expectedTotal warna, skor ${formatOneDecimal(avgScore)})"
+            else -> "Pantulan kurang valid ($passedSteps/$expectedTotal warna, ambang ${formatOneDecimal(profile.chromaThresh)})"
+        }
+        return FlashAntiSpoofVerdict(
+            passed = passed,
+            passedSteps = passedSteps,
+            totalSteps = expectedTotal,
+            avgScore = avgScore,
+            lightProfile = profile,
+            summary = summary
+        )
     }
 
     fun l2Normalize(vec: FloatArray): FloatArray {

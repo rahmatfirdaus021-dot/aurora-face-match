@@ -204,14 +204,15 @@ class ActionTracker(private val action: LivenessAction) {
 
             LivenessAction.LOOK_RIGHT -> {
                 if (!m.hasIris) {
-                    val p = (max(m.lookRightScore, m.lookLeftScore) / 0.45f).coerceIn(0f, 1f)
+                    val p = (max(m.lookRightScore, m.lookLeftScore) / 0.42f).coerceIn(0f, 1f)
                     if (p >= 1f) holdFrames++ else holdFrames = max(0, holdFrames - 1)
                     ActionUpdate(p, holdFrames >= 2, if (holdFrames >= 2) "Berhasil!" else "Lirik ke kanan")
                 } else {
-                    val target = 0.055f
-                    val delta = m.irisOffsetX - baseIris
-                    val p = (delta / target).coerceIn(0f, 1f)
-                    if (delta >= target) holdFrames++ else holdFrames = max(0, holdFrames - 1)
+                    val target = 0.048f
+                    val irisProgress = (m.irisOffsetX - baseIris) / target
+                    val bsProgress = max(m.lookRightScore, m.lookLeftScore) / 0.50f
+                    val p = max(irisProgress, bsProgress * 0.85f).coerceIn(0f, 1f)
+                    if (irisProgress >= 1f || bsProgress >= 1f) holdFrames++ else holdFrames = max(0, holdFrames - 1)
                     val done = holdFrames >= 2
                     ActionUpdate(p, done, if (done) "Berhasil!" else "Arahkan bola mata ke kanan")
                 }
@@ -219,14 +220,15 @@ class ActionTracker(private val action: LivenessAction) {
 
             LivenessAction.LOOK_LEFT -> {
                 if (!m.hasIris) {
-                    val p = (max(m.lookLeftScore, m.lookRightScore) / 0.45f).coerceIn(0f, 1f)
+                    val p = (max(m.lookLeftScore, m.lookRightScore) / 0.42f).coerceIn(0f, 1f)
                     if (p >= 1f) holdFrames++ else holdFrames = max(0, holdFrames - 1)
                     ActionUpdate(p, holdFrames >= 2, if (holdFrames >= 2) "Berhasil!" else "Lirik ke kiri")
                 } else {
-                    val target = 0.055f
-                    val delta = baseIris - m.irisOffsetX
-                    val p = (delta / target).coerceIn(0f, 1f)
-                    if (delta >= target) holdFrames++ else holdFrames = max(0, holdFrames - 1)
+                    val target = 0.048f
+                    val irisProgress = (baseIris - m.irisOffsetX) / target
+                    val bsProgress = max(m.lookLeftScore, m.lookRightScore) / 0.50f
+                    val p = max(irisProgress, bsProgress * 0.85f).coerceIn(0f, 1f)
+                    if (irisProgress >= 1f || bsProgress >= 1f) holdFrames++ else holdFrames = max(0, holdFrames - 1)
                     val done = holdFrames >= 2
                     ActionUpdate(p, done, if (done) "Berhasil!" else "Arahkan bola mata ke kiri")
                 }

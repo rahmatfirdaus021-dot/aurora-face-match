@@ -42,54 +42,13 @@ jobs:
           cache-provider: basic
           validate-wrappers: false
 
-      - name: 5b. Auto-patch baris 238 & cek semua file Kotlin
-        run: |
-          python3 - <<'PY'
-          import os
-          path = "app/src/main/java/com/aurora/facematch/MainActivity.kt"
-          with open(path, "r", encoding="utf-8") as f:
-              lines = f.read().splitlines(True)
-
-          out = []
-          patched = 0
-          for line in lines:
-              if "similarityText" in line and '"%.2f".format(sim)' in line:
-                  indent = line[:len(line) - len(line.lstrip())]
-                  new_lines = [
-                      "val cosCenti = kotlin.math.round(sim * 100f).toInt()",
-                      'val cosSign = if (cosCenti < 0) "-" else ""',
-                      "val cosAbs = kotlin.math.abs(cosCenti)",
-                      'val cosFrac = (cosAbs % 100).toString().padStart(2, "0"[0])',
-                      'similarityText = pct.toString() + "% (cos=" + cosSign + (cosAbs / 100) + "." + cosFrac + ")"',
-                  ]
-                  for nl in new_lines:
-                      out.append(indent + nl + "\n")
-                  patched += 1
-              else:
-                  out.append(line)
-
-          with open(path, "w", encoding="utf-8") as f:
-              f.writelines(out)
-
-          print(f"PATCHED={patched}, BEFORE={len(lines)}, AFTER={len(out)}")
-          for root, _, files in os.walk("app/src"):
-              for fn in sorted(files):
-                  if fn.endswith(".kt"):
-                      p = os.path.join(root, fn)
-                      with open(p, "r", encoding="utf-8") as f:
-                          c = f.read()
-                      print(f"KT {p} lines={len(c.splitlines())} braces={c.count('{')}/{c.count('}')} parens={c.count('(')}/{c.count(')')} quotes={c.count(chr(34))}")
-          print("--- LINES 234-246 AFTER PATCH ---")
-          for i in range(233, min(246, len(out))):
-              print(f"{i+1:3d}|{out[i].rstrip()}")
-          PY
-
       - name: 6. Compile menjadi APK Debug
         run: gradle assembleDebug --no-daemon
 
       - name: 7. Unggah file APK langsung (tanpa ZIP)
         uses: actions/upload-artifact@v7
         with:
+          name: aurora-face-match-debug.apk
           path: app/build/outputs/apk/debug/app-debug.apk
           archive: false
           if-no-files-found: error
