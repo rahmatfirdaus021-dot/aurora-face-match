@@ -147,9 +147,10 @@ private data class FlashColorStep(
 
 private val FLASH_STEPS = listOf(
     FlashColorStep("Merah", Color(0xFFFF1414), false),
-    FlashColorStep("Lime", Color(0xFFC6EA3C), true),
+    FlashColorStep("Kuning", Color(0xFFFFD600), true),
     FlashColorStep("Hijau", Color(0xFF16D938), true),
-    FlashColorStep("Biru", Color(0xFF1C3DFF), false)
+    FlashColorStep("Biru", Color(0xFF1C3DFF), false),
+    FlashColorStep("Putih", Color(0xFFFFFFFF), true)
 )
 
 private val RANDOM_COUNT_OPTIONS = listOf(1, 2, 3, 4, 5, 8)
@@ -205,6 +206,8 @@ private fun rotateAndMirror(
 private data class VerificationConfig(
     val sensitivity: Sensitivity,
     val flashEnabled: Boolean,
+    val flashMode: FlashMode = FlashMode.RANDOM,
+    val flashOrder: List<String> = FLASH_STEPS.map { it.label },
     val recheckEnabled: Boolean,
     val queue: List<LivenessAction>
 )
@@ -278,6 +281,7 @@ private fun AuroraFaceMatchApp() {
     var randomCount by remember { mutableIntStateOf(3) }
     val selectedActions = remember { mutableStateListOf(LivenessAction.TURN_RIGHT) }
     var flashEnabled by remember { mutableStateOf(true) }
+    var flashMode by remember { mutableStateOf(FlashMode.RANDOM) }
     var recheckEnabled by remember { mutableStateOf(true) }
 
     // State model & foto acuan
@@ -305,6 +309,8 @@ private fun AuroraFaceMatchApp() {
             VerificationConfig(
                 sensitivity = Sensitivity.SEDANG,
                 flashEnabled = true,
+                flashMode = FlashMode.RANDOM,
+                flashOrder = FLASH_STEPS.map { it.label },
                 recheckEnabled = true,
                 queue = listOf(LivenessAction.TURN_RIGHT)
             )
@@ -325,6 +331,7 @@ private fun AuroraFaceMatchApp() {
     var initialMatchCos by remember { mutableStateOf<Float?>(null) }
     val flashRecords = remember { mutableStateListOf<FlashStepRecord>() }
     val actionRecords = remember { mutableStateListOf<ActionStepRecord>() }
+    var sessionVideoClips by remember { mutableStateOf<List<VideoClipRef>>(emptyList()) }
     var recheckPassed by remember { mutableStateOf<Boolean?>(null) }
     var recheckPct by remember { mutableStateOf<Int?>(null) }
     var recheckCos by remember { mutableStateOf<Float?>(null) }
@@ -351,6 +358,8 @@ private fun AuroraFaceMatchApp() {
     val refEmbeddingRef = remember { AtomicReference<FloatArray?>(null) }
     val embedderRef = remember { AtomicReference<FaceEmbedder?>(null) }
     val latestRgbRef = remember { AtomicReference(RgbSample(0f, 0f, 0f, 0f)) }
+    val videoRecorderRef = remember { AtomicReference<VideoClipSessionRecorder?>(null) }
+    val finishingRef = remember { AtomicLong(0L) }
     val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
 
     LaunchedEffect(screen) { screenRef.set(screen) }
@@ -358,79 +367,138 @@ private fun AuroraFaceMatchApp() {
     LaunchedEffect(verifyConfig) { configRef.set(verifyConfig) }
 
     fun finishSession() {
+        if (!finishingRef.compareAndSet(0L, 1L)) return
         brightnessGuard?.restore()
         runCatching { activeCamera?.setRgbFlashLock(false) }
 
-        val nowMs = System.currentTimeMillis()
+        val recorder = videoRecorderRef.getAndSet(null)
+        val nowMs = recorder?.sessionId ?: System.currentTimeMillis()
         sessionTimestampMs = nowMs
         val cfg = configRef.get()
+        val flashList = flashRecords.toList()
+        val actionList = actionRecords.toList()
+        val expectedFlashCount = cfg.flashOrder.ifEmpty { FLASH_STEPS.map { it.label } }.size
         val computedFlashVerdict = if (cfg.flashEnabled) {
-            FaceMath.evaluateFlashVerdict(flashRecords.toList(), sessionLightProfile, FLASH_STEPS.size)
+            FaceMath.evaluateFlashVerdict(flashList, sessionLightProfile, expectedFlashCount)
         } else {
             null
         }
         flashVerdict = computedFlashVerdict
 
-        val allActionsPassed = actionRecords.size == cfg.queue.size && actionRecords.all { it.passed }
+        val allActionsPassed = actionList.size == cfg.queue.size && actionList.all { it.passed }
         val flashOk = !cfg.flashEnabled || computedFlashVerdict?.passed == true
         val recheckOk = !cfg.recheckEnabled || recheckPassed == true
         val overallPassed = initialMatchPct != null && flashOk && allActionsPassed && recheckOk
 
-        val entry = VerificationHistoryEntry(
-            id = nowMs,
-            timestampMs = nowMs,
-            overallPassed = overallPassed,
-            sensitivityLabel = cfg.sensitivity.label,
-            lightLabel = sessionLightLabel,
-            initialPct = initialMatchPct ?: 0,
-            initialCos = initialMatchCos ?: 0f,
-            flashEnabled = cfg.flashEnabled,
-            flashPassed = computedFlashVerdict?.passed ?: true,
-            flashStepsPassed = computedFlashVerdict?.passedSteps ?: 0,
-            flashTotalSteps = if (cfg.flashEnabled) FLASH_STEPS.size else 0,
-            flashAvgScore = computedFlashVerdict?.avgScore ?: 0f,
-            flashSummary = computedFlashVerdict?.summary ?: "Nonaktif",
-            flashDeltaLog = flashRecords.joinToString("; ") {
-                "${it.label}:${if (it.passed) "OK" else "LOW"}(${it.dr},${it.dg},${it.db})"
-            },
-            actionsPassed = actionRecords.count { it.passed },
-            actionsTotal = cfg.queue.size,
-            actionsSummary = actionRecords.joinToString("; ") { rec ->
-                val sec = ((rec.durationMs / 100L) / 10f).toString()
-                "${rec.action.title}:${if (rec.passed) "OK" else "FAIL"}(${sec}s)"
-            },
-            recheckEnabled = cfg.recheckEnabled,
-            recheckPassed = recheckPassed == true,
-            recheckPct = recheckPct ?: -1,
-            recheckCos = recheckCos ?: 0f
-        )
-        lastHistoryEntry = entry
-        historyEntries = VerificationHistoryStore.append(context, entry)
+        scope.launch {
+            val committedClips = if (recorder != null) {
+                withContext(Dispatchers.IO) {
+                    recorder.commitToPermanent()
+                }
+            } else {
+                emptyList()
+            }
+            val mappedClips = committedClips.map { meta ->
+                if (meta.kind == "RGB") {
+                    val passed = computedFlashVerdict?.passed == true
+                    val passedCount = computedFlashVerdict?.passedSteps ?: 0
+                    val detail = "$passedCount/$expectedFlashCount warna • ${if (passed) "Lulus" else "Gagal"}"
+                    VideoClipRef(
+                        id = meta.id,
+                        label = meta.label,
+                        kind = meta.kind,
+                        passed = passed,
+                        detail = detail,
+                        filePath = meta.tempFile.absolutePath
+                    )
+                } else {
+                    val rec = actionList.getOrNull(meta.actionIndex)
+                    val passed = rec?.passed == true
+                    val sec = if (rec != null) ((rec.durationMs / 100L) / 10f).toString() else "0.0"
+                    val detail = if (passed) "Lulus (${sec}s)" else "Timeout (${sec}s)"
+                    VideoClipRef(
+                        id = meta.id,
+                        label = meta.label,
+                        kind = meta.kind,
+                        actionName = meta.actionName,
+                        actionIndex = meta.actionIndex,
+                        passed = passed,
+                        detail = detail,
+                        filePath = meta.tempFile.absolutePath
+                    )
+                }
+            }
+            sessionVideoClips = mappedClips
 
-        if (overallPassed) {
-            triggerHapticPattern(context, longArrayOf(0L, 45L, 70L, 85L))
-        } else {
-            triggerHapticPattern(context, longArrayOf(0L, 120L, 60L, 120L))
+            val entry = VerificationHistoryEntry(
+                id = nowMs,
+                timestampMs = nowMs,
+                overallPassed = overallPassed,
+                sensitivityLabel = cfg.sensitivity.label,
+                lightLabel = sessionLightLabel,
+                initialPct = initialMatchPct ?: 0,
+                initialCos = initialMatchCos ?: 0f,
+                flashEnabled = cfg.flashEnabled,
+                flashMode = if (cfg.flashEnabled) cfg.flashMode.label else "",
+                flashOrder = if (cfg.flashEnabled) cfg.flashOrder.joinToString(">") else "",
+                flashPassed = computedFlashVerdict?.passed ?: true,
+                flashStepsPassed = computedFlashVerdict?.passedSteps ?: 0,
+                flashTotalSteps = if (cfg.flashEnabled) expectedFlashCount else 0,
+                flashAvgScore = computedFlashVerdict?.avgScore ?: 0f,
+                flashSummary = computedFlashVerdict?.summary ?: "Nonaktif",
+                flashDeltaLog = flashList.joinToString("; ") {
+                    "${it.label}:${if (it.passed) "OK" else "LOW"}(${it.dr},${it.dg},${it.db})"
+                },
+                actionsPassed = actionList.count { it.passed },
+                actionsTotal = cfg.queue.size,
+                actionsSummary = actionList.joinToString("; ") { rec ->
+                    val sec = ((rec.durationMs / 100L) / 10f).toString()
+                    "${rec.action.title}:${if (rec.passed) "OK" else "FAIL"}(${sec}s)"
+                },
+                recheckEnabled = cfg.recheckEnabled,
+                recheckPassed = recheckPassed == true,
+                recheckPct = recheckPct ?: -1,
+                recheckCos = recheckCos ?: 0f,
+                videoClips = mappedClips
+            )
+            lastHistoryEntry = entry
+            historyEntries = VerificationHistoryStore.append(context, entry)
+
+            if (overallPassed) {
+                triggerHapticPattern(context, longArrayOf(0L, 45L, 70L, 85L))
+            } else {
+                triggerHapticPattern(context, longArrayOf(0L, 120L, 60L, 120L))
+            }
+            screen = AppScreen.RESULT
+            finishingRef.set(0L)
         }
-        screen = AppScreen.RESULT
     }
 
     fun advanceAfterAction(passed: Boolean, elapsedMs: Long) {
+        videoRecorderRef.get()?.endCurrentClip()
         val cfg = configRef.get()
         val idx = actionIndexRef.get().toInt()
         val act = cfg.queue.getOrNull(idx) ?: return
         actionRecords.add(ActionStepRecord(act, passed, elapsedMs))
         val nextIdx = idx + 1
         if (nextIdx < cfg.queue.size) {
+            val nextAct = cfg.queue[nextIdx]
             actionIndexRef.set(nextIdx.toLong())
             actionIndex = nextIdx
-            trackerRef.set(ActionTracker(cfg.queue[nextIdx]))
+            trackerRef.set(ActionTracker(nextAct))
             actionStartRef.set(SystemClock.uptimeMillis())
             actionProgress = 0f
-            actionStatus = cfg.queue[nextIdx].instruction
+            actionStatus = nextAct.instruction
             actionTimeLeftSec = (ACTION_TIMEOUT_MS / 1000L).toInt()
             actionCelebration = false
             actionLockedRef.set(0L)
+            videoRecorderRef.get()?.startClip(
+                id = "action_$nextIdx",
+                label = nextAct.title,
+                kind = "ACTION",
+                actionName = nextAct.name,
+                actionIndex = nextIdx
+            )
         } else if (cfg.recheckEnabled) {
             matchStreakRef.set(0L)
             lastEmbedAtRef.set(0L)
@@ -455,9 +523,22 @@ private fun AuroraFaceMatchApp() {
         }
         if (queue.isEmpty()) return
 
+        val flashOrder = if (flashMode == FlashMode.RANDOM) {
+            FLASH_STEPS.map { it.label }.shuffled()
+        } else {
+            FLASH_STEPS.map { it.label }
+        }
+
+        videoRecorderRef.getAndSet(null)?.discard()
+        val sessionId = System.currentTimeMillis()
+        videoRecorderRef.set(VideoClipSessionRecorder(context, sessionId))
+        finishingRef.set(0L)
+
         verifyConfig = VerificationConfig(
             sensitivity = sensitivity,
             flashEnabled = flashEnabled,
+            flashMode = flashMode,
+            flashOrder = flashOrder,
             recheckEnabled = recheckEnabled,
             queue = queue
         )
@@ -467,6 +548,7 @@ private fun AuroraFaceMatchApp() {
         flashVerdict = null
         flashRecords.clear()
         actionRecords.clear()
+        sessionVideoClips = emptyList()
         recheckPassed = null
         recheckPct = null
         recheckCos = null
@@ -482,7 +564,7 @@ private fun AuroraFaceMatchApp() {
         actionCelebration = false
         actionLockedRef.set(0L)
         trackerRef.set(ActionTracker(queue.first()))
-        flashIdx = 0
+        flashIdx = FLASH_STEPS.indexOfFirst { it.label == flashOrder.first() }.coerceAtLeast(0)
         verifyStage = VerifyStage.FACE_MATCH
         sessionTick++
         openCameraScreen(AppScreen.VERIFY)
@@ -606,10 +688,18 @@ private fun AuroraFaceMatchApp() {
                                     if (cfg.flashEnabled) {
                                         verifyStage = VerifyStage.RGB_FLASH
                                     } else {
+                                        val firstAct = cfg.queue.first()
                                         actionStartRef.set(SystemClock.uptimeMillis())
-                                        trackerRef.set(ActionTracker(cfg.queue.first()))
-                                        actionStatus = cfg.queue.first().instruction
+                                        trackerRef.set(ActionTracker(firstAct))
+                                        actionStatus = firstAct.instruction
                                         actionProgress = 0f
+                                        videoRecorderRef.get()?.startClip(
+                                            id = "action_0",
+                                            label = firstAct.title,
+                                            kind = "ACTION",
+                                            actionName = firstAct.name,
+                                            actionIndex = 0
+                                        )
                                         verifyStage = VerifyStage.ACTION
                                     }
                                 }
@@ -723,6 +813,7 @@ private fun AuroraFaceMatchApp() {
     DisposableEffect(Unit) {
         onDispose {
             brightnessGuard?.restore()
+            videoRecorderRef.getAndSet(null)?.discard()
             runCatching { landmarkerBundle?.landmarker?.close() }
             runCatching { embedderRef.get()?.close() }
             analysisExecutor.shutdown()
@@ -732,28 +823,38 @@ private fun AuroraFaceMatchApp() {
     // Jalankan sekuens Flash RGB Aurora saat masuk tahap RGB_FLASH
     LaunchedEffect(screen, verifyStage, sessionTick) {
         if (screen != AppScreen.VERIFY || verifyStage != VerifyStage.RGB_FLASH) return@LaunchedEffect
+        val cfg = verifyConfig
+        val order = cfg.flashOrder.ifEmpty { FLASH_STEPS.map { it.label } }
         val base = latestRgbRef.get()
         flashRecords.clear()
+        videoRecorderRef.get()?.startClip(
+            id = "rgb_flash",
+            label = "Flash RGB (${cfg.flashMode.label})",
+            kind = "RGB"
+        )
         brightnessGuard?.boostToMax()
         runCatching { activeCamera?.setRgbFlashLock(true) }
         triggerHaptic(context, durationMs = 25L, amplitude = 90)
         delay(220)
         try {
-            for (i in FLASH_STEPS.indices) {
-                flashIdx = i
+            for (label in order) {
+                val idx = FLASH_STEPS.indexOfFirst { it.label == label }.coerceAtLeast(0)
+                flashIdx = idx
                 delay(550)
                 val cur = latestRgbRef.get()
                 flashRecords.add(
                     FaceMath.evaluateFlashStep(
-                        label = FLASH_STEPS[i].label,
+                        label = FLASH_STEPS[idx].label,
                         dr = (cur.r - base.r).toInt(),
                         dg = (cur.g - base.g).toInt(),
                         db = (cur.b - base.b).toInt(),
-                        profile = sessionLightProfile
+                        profile = sessionLightProfile,
+                        dy = cur.y - base.y
                     )
                 )
             }
         } finally {
+            videoRecorderRef.get()?.endCurrentClip()
             runCatching { activeCamera?.setRgbFlashLock(false) }
             brightnessGuard?.restore()
         }
@@ -767,6 +868,13 @@ private fun AuroraFaceMatchApp() {
             actionProgress = 0f
             actionStatus = firstAct.instruction
             actionTimeLeftSec = (ACTION_TIMEOUT_MS / 1000L).toInt()
+            videoRecorderRef.get()?.startClip(
+                id = "action_0",
+                label = firstAct.title,
+                kind = "ACTION",
+                actionName = firstAct.name,
+                actionIndex = 0
+            )
             verifyStage = VerifyStage.ACTION
         }
     }
@@ -891,6 +999,8 @@ private fun AuroraFaceMatchApp() {
                 onClearActions = { selectedActions.clear() },
                 flashEnabled = flashEnabled,
                 onFlashEnabledChange = { flashEnabled = it },
+                flashMode = flashMode,
+                onFlashModeChange = { flashMode = it },
                 recheckEnabled = recheckEnabled,
                 onRecheckEnabledChange = { recheckEnabled = it },
                 canStart = canStart,
@@ -941,6 +1051,8 @@ private fun AuroraFaceMatchApp() {
                 landmarkerBundle = landmarkerBundle,
                 liveBitmapRef = liveBitmapRef,
                 lastFrameTsRef = lastFrameTsRef,
+                stageRef = stageRef,
+                videoRecorderRef = videoRecorderRef,
                 config = verifyConfig,
                 stage = verifyStage,
                 flashIdx = flashIdx,
@@ -958,6 +1070,7 @@ private fun AuroraFaceMatchApp() {
                 onCameraReady = { activeCamera = it },
                 onCancel = {
                     brightnessGuard?.restore()
+                    videoRecorderRef.getAndSet(null)?.discard()
                     runCatching { activeCamera?.setRgbFlashLock(false) }
                     screen = AppScreen.SETUP
                 }
@@ -975,6 +1088,7 @@ private fun AuroraFaceMatchApp() {
                 sessionTimestampMs = sessionTimestampMs,
                 lastHistoryEntry = lastHistoryEntry,
                 actionRecords = actionRecords,
+                videoClips = sessionVideoClips,
                 recheckPassed = recheckPassed,
                 recheckPct = recheckPct,
                 recheckCos = recheckCos,
@@ -990,9 +1104,18 @@ private fun AuroraFaceMatchApp() {
         AppScreen.HISTORY -> {
             HistoryScreen(
                 entries = historyEntries,
+                onDeleteEntry = { entryId ->
+                    historyEntries = VerificationHistoryStore.deleteById(context, entryId)
+                    if (lastHistoryEntry?.id == entryId) {
+                        lastHistoryEntry = null
+                        sessionVideoClips = emptyList()
+                    }
+                },
                 onClearHistory = {
                     VerificationHistoryStore.clear(context)
                     historyEntries = emptyList()
+                    lastHistoryEntry = null
+                    sessionVideoClips = emptyList()
                 },
                 onBack = {
                     screen = if (returnToResultFromHistory) AppScreen.RESULT else AppScreen.SETUP
@@ -1023,6 +1146,8 @@ private fun SetupScreen(
     onClearActions: () -> Unit,
     flashEnabled: Boolean,
     onFlashEnabledChange: (Boolean) -> Unit,
+    flashMode: FlashMode,
+    onFlashModeChange: (FlashMode) -> Unit,
     recheckEnabled: Boolean,
     onRecheckEnabledChange: (Boolean) -> Unit,
     canStart: Boolean,
@@ -1372,42 +1497,115 @@ private fun SetupScreen(
             elevation = CardDefaults.cardElevation(defaultElevation = 1.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        RainbowDotIcon(modifier = Modifier.size(14.dp))
-                        Spacer(Modifier.width(7.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            RainbowDotIcon(modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                "Flash RGB Aurora",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF1F1F1F)
+                            )
+                        }
+                        Spacer(Modifier.height(3.dp))
                         Text(
-                            "Flash RGB Aurora",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color(0xFF1F1F1F)
+                            text = if (flashMode == FlashMode.RANDOM) {
+                                "Acak: Merah, Kuning, Hijau, Biru, Putih."
+                            } else {
+                                "Otomatis: Merah → Kuning → Hijau → Biru → Putih."
+                            },
+                            fontSize = 11.5.sp,
+                            color = Color(0xFF666666)
                         )
                     }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        "Merah → Lime → Hijau → Biru setelah wajah cocok.",
-                        fontSize = 11.5.sp,
-                        color = Color(0xFF666666)
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = flashEnabled,
+                        onCheckedChange = onFlashEnabledChange,
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = AuroraOrange,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = Color(0xFFD5D5DC),
+                            uncheckedBorderColor = Color.Transparent
+                        )
                     )
                 }
-                Spacer(Modifier.width(8.dp))
-                Switch(
-                    checked = flashEnabled,
-                    onCheckedChange = onFlashEnabledChange,
-                    colors = SwitchDefaults.colors(
-                        checkedThumbColor = Color.White,
-                        checkedTrackColor = AuroraOrange,
-                        uncheckedThumbColor = Color.White,
-                        uncheckedTrackColor = Color(0xFFD5D5DC),
-                        uncheckedBorderColor = Color.Transparent
-                    )
-                )
+
+                if (flashEnabled) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(Color(0xFFF2F2F5))
+                            .padding(3.dp)
+                    ) {
+                        FlashMode.entries.forEach { mode ->
+                            val active = mode == flashMode
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (active) Color.White else Color.Transparent,
+                                shadowElevation = if (active) 1.dp else 0.dp,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable { onFlashModeChange(mode) }
+                            ) {
+                                Text(
+                                    text = "Mode ${mode.label}",
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (active) AuroraOrange else Color(0xFF666666),
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FLASH_STEPS.forEach { step ->
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(10.dp)
+                                        .clip(CircleShape)
+                                        .background(step.color)
+                                        .border(
+                                            width = if (step.label == "Putih") 1.dp else 0.dp,
+                                            color = if (step.label == "Putih") Color(0xFFCCCCCC) else Color.Transparent,
+                                            shape = CircleShape
+                                        )
+                                )
+                                Text(
+                                    text = step.label,
+                                    fontSize = 10.5.sp,
+                                    color = Color(0xFF666666)
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1627,6 +1825,7 @@ private fun FrontCameraPreview(
     liveBitmapRef: AtomicReference<Bitmap?>,
     lastFrameTsRef: AtomicLong,
     onCameraReady: (Camera) -> Unit,
+    onFrame: ((Bitmap, Long) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -1677,6 +1876,7 @@ private fun FrontCameraPreview(
                         val prevTs = lastFrameTsRef.get()
                         val ts = if (tsNow > prevTs) tsNow else prevTs + 1L
                         lastFrameTsRef.set(ts)
+                        onFrame?.invoke(upright, ts)
                         helper.landmarker.detectAsync(
                             BitmapImageBuilder(upright).build(),
                             ts
@@ -1811,6 +2011,8 @@ private fun VerifyScreen(
     landmarkerBundle: FaceLandmarkerHelper.LiveLandmarker?,
     liveBitmapRef: AtomicReference<Bitmap?>,
     lastFrameTsRef: AtomicLong,
+    stageRef: AtomicReference<VerifyStage>,
+    videoRecorderRef: AtomicReference<VideoClipSessionRecorder?>,
     config: VerificationConfig,
     stage: VerifyStage,
     flashIdx: Int,
@@ -1836,6 +2038,7 @@ private fun VerifyScreen(
     val currentAction = config.queue.getOrNull(actionIndex)
 
     val targetRingColor = when {
+        stage == VerifyStage.RGB_FLASH && currentFlash?.label == "Putih" -> Color(0xFFD0D0D8)
         stage == VerifyStage.RGB_FLASH -> Color.White
         actionCelebration -> AuroraGreen
         liveFaceCount == 1 && (stage == VerifyStage.ACTION) -> AuroraOrange
@@ -1905,7 +2108,7 @@ private fun VerifyScreen(
         } else {
             Spacer(Modifier.height(12.dp))
             Text(
-                "AE/AWB terkunci • Layar 100% • Tahan wajah di tengah",
+                "Mode ${config.flashMode.label} • AE/AWB terkunci • Layar 100%",
                 fontSize = 12.sp,
                 color = textMuted,
                 textAlign = TextAlign.Center
@@ -1929,6 +2132,12 @@ private fun VerifyScreen(
                 liveBitmapRef = liveBitmapRef,
                 lastFrameTsRef = lastFrameTsRef,
                 onCameraReady = onCameraReady,
+                onFrame = { bmp, ts ->
+                    val curStage = stageRef.get()
+                    if (curStage == VerifyStage.RGB_FLASH || curStage == VerifyStage.ACTION) {
+                        videoRecorderRef.get()?.offerFrame(bmp, ts)
+                    }
+                },
                 modifier = Modifier.fillMaxSize()
             )
         }
@@ -2030,6 +2239,7 @@ private fun ResultScreen(
     sessionTimestampMs: Long,
     lastHistoryEntry: VerificationHistoryEntry?,
     actionRecords: List<ActionStepRecord>,
+    videoClips: List<VideoClipRef>,
     recheckPassed: Boolean?,
     recheckPct: Int?,
     recheckCos: Float?,
@@ -2039,7 +2249,9 @@ private fun ResultScreen(
 ) {
     val context = LocalContext.current
     var csvCopied by remember { mutableStateOf(false) }
+    var activeClipIndex by remember { mutableStateOf<Int?>(null) }
 
+    val flashOrderList = config.flashOrder.ifEmpty { FLASH_STEPS.map { it.label } }
     val allActionsPassed = actionRecords.size == config.queue.size && actionRecords.all { it.passed }
     val flashOk = !config.flashEnabled || flashVerdict?.passed == true
     val recheckOk = !config.recheckEnabled || recheckPassed == true
@@ -2053,6 +2265,15 @@ private fun ResultScreen(
         !allActionsPassed -> "Beberapa tantangan aksi belum selesai."
         config.recheckEnabled && !recheckOk -> "Cek ulang anti-tukar wajah tidak cocok."
         else -> "Semua tahapan wajah cocok, anti-spoof & liveness lolos."
+    }
+
+    if (activeClipIndex != null && videoClips.isNotEmpty()) {
+        VideoClipPlayerDialog(
+            clips = videoClips,
+            initialIndex = activeClipIndex!!,
+            sessionTimestampMs = sessionTimestampMs,
+            onDismiss = { activeClipIndex = null }
+        )
     }
 
     Column(
@@ -2128,7 +2349,7 @@ private fun ResultScreen(
             )
             MetricCard(
                 title = "Flash RGB",
-                value = if (!config.flashEnabled) "Off" else "${flashVerdict?.passedSteps ?: 0}/${FLASH_STEPS.size}",
+                value = if (!config.flashEnabled) "Off" else "${flashVerdict?.passedSteps ?: 0}/${flashOrderList.size}",
                 ok = flashOk,
                 modifier = Modifier.weight(1f)
             )
@@ -2142,6 +2363,7 @@ private fun ResultScreen(
 
         // Detail Flash RGB Anti-Spoof
         if (config.flashEnabled) {
+            val rgbClipIdx = videoClips.indexOfFirst { it.kind == "RGB" }
             Card(
                 colors = CardDefaults.cardColors(containerColor = Color.White),
                 shape = RoundedCornerShape(18.dp),
@@ -2156,22 +2378,39 @@ private fun ResultScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                             RainbowDotIcon(modifier = Modifier.size(14.dp))
                             Spacer(Modifier.width(7.dp))
-                            Text("Flash RGB Aurora", fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                "Flash RGB (${config.flashMode.label})",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
                         }
-                        Text(
-                            text = if (flashVerdict?.passed == true) "✓ Lulus" else "✕ Gagal",
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = if (flashVerdict?.passed == true) AuroraGreen else Color(0xFFD32F2F)
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (rgbClipIdx >= 0) {
+                                PlayClipButton(onClick = { activeClipIndex = rgbClipIdx })
+                            }
+                            Text(
+                                text = if (flashVerdict?.passed == true) "✓ Lulus" else "✕ Gagal",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (flashVerdict?.passed == true) AuroraGreen else Color(0xFFD32F2F)
+                            )
+                        }
                     }
                     Text(
                         text = flashVerdict?.summary ?: "Tidak ada data Flash RGB.",
                         fontSize = 11.5.sp,
                         color = Color(0xFF666666)
+                    )
+                    Text(
+                        text = "Urutan: ${flashOrderList.joinToString(" → ")}",
+                        fontSize = 11.sp,
+                        color = Color(0xFF777777)
                     )
                     if (flashRecords.isNotEmpty()) {
                         val rows = flashRecords.chunked(2)
@@ -2212,13 +2451,33 @@ private fun ResultScreen(
                 verticalArrangement = Arrangement.spacedBy(9.dp)
             ) {
                 Text("Detail Tantangan Aksi", fontSize = 13.5.sp, fontWeight = FontWeight.Bold)
-                actionRecords.forEach { rec ->
+                actionRecords.forEachIndexed { idx, rec ->
                     val sec = ((rec.durationMs / 100L) / 10f).toString()
-                    ResultRow(
-                        label = rec.action.title,
-                        value = if (rec.passed) "✓ Lulus (${sec}s)" else "✕ Timeout (${sec}s)",
-                        ok = rec.passed
-                    )
+                    val clipIdx = videoClips.indexOfFirst { it.kind == "ACTION" && it.actionIndex == idx }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = rec.action.title,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF222222)
+                            )
+                            Text(
+                                text = if (rec.passed) "✓ Lulus (${sec}s)" else "✕ Timeout (${sec}s)",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (rec.passed) AuroraGreen else Color(0xFFD32F2F)
+                            )
+                        }
+                        if (clipIdx >= 0) {
+                            Spacer(Modifier.width(8.dp))
+                            PlayClipButton(onClick = { activeClipIndex = clipIdx })
+                        }
+                    }
                 }
 
                 if (config.recheckEnabled) {
@@ -2384,6 +2643,11 @@ private fun FlashStepMiniCard(
                             .size(10.dp)
                             .clip(CircleShape)
                             .background(swatch)
+                            .border(
+                                width = if (record.label.equals("Putih", ignoreCase = true)) 1.dp else 0.dp,
+                                color = if (record.label.equals("Putih", ignoreCase = true)) Color(0xFFCCCCCC) else Color.Transparent,
+                                shape = CircleShape
+                            )
                     )
                     Spacer(Modifier.width(5.dp))
                     Text(record.label, fontSize = 11.5.sp, fontWeight = FontWeight.Bold, color = Color(0xFF222222))
@@ -2401,7 +2665,11 @@ private fun FlashStepMiniCard(
                 color = Color(0xFF555555)
             )
             Text(
-                text = "Skor ${FaceMath.formatOneDecimal(record.chromaScore)} / ≥${FaceMath.formatOneDecimal(record.threshold)}",
+                text = if (record.expectedChannel == "Y") {
+                    "ΔY ${FaceMath.formatOneDecimal(record.chromaScore)} / ≥${FaceMath.formatOneDecimal(record.threshold)}"
+                } else {
+                    "Skor ${FaceMath.formatOneDecimal(record.chromaScore)} / ≥${FaceMath.formatOneDecimal(record.threshold)}"
+                },
                 fontSize = 10.sp,
                 color = if (record.passed) AuroraGreen else Color(0xFFD32F2F)
             )
@@ -2412,13 +2680,25 @@ private fun FlashStepMiniCard(
 @Composable
 private fun HistoryScreen(
     entries: List<VerificationHistoryEntry>,
+    onDeleteEntry: (Long) -> Unit,
     onClearHistory: () -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     var csvCopied by remember { mutableStateOf(false) }
+    var playingEntry by remember { mutableStateOf<VerificationHistoryEntry?>(null) }
     val passCount = entries.count { it.overallPassed }
     val failCount = entries.size - passCount
+
+    val activePlayEntry = playingEntry
+    if (activePlayEntry != null && activePlayEntry.videoClips.isNotEmpty()) {
+        VideoClipPlayerDialog(
+            clips = activePlayEntry.videoClips,
+            initialIndex = 0,
+            sessionTimestampMs = activePlayEntry.timestampMs,
+            onDismiss = { playingEntry = null }
+        )
+    }
 
     Column(
         modifier = Modifier
@@ -2494,8 +2774,8 @@ private fun HistoryScreen(
                     modifier = Modifier.height(44.dp)
                 ) {
                     Text(
-                        "Hapus",
-                        fontSize = 12.5.sp,
+                        "Hapus Semua",
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color(0xFFD32F2F)
                     )
@@ -2503,7 +2783,11 @@ private fun HistoryScreen(
             }
 
             entries.forEach { entry ->
-                HistoryEntryCard(entry = entry)
+                HistoryEntryCard(
+                    entry = entry,
+                    onPlayVideos = { playingEntry = entry },
+                    onDelete = { onDeleteEntry(entry.id) }
+                )
             }
         } else {
             Card(
@@ -2526,7 +2810,11 @@ private fun HistoryScreen(
 }
 
 @Composable
-private fun HistoryEntryCard(entry: VerificationHistoryEntry) {
+private fun HistoryEntryCard(
+    entry: VerificationHistoryEntry,
+    onPlayVideos: () -> Unit,
+    onDelete: () -> Unit
+) {
     val badgeColor = if (entry.overallPassed) AuroraGreen else Color(0xFFD32F2F)
     Card(
         colors = CardDefaults.cardColors(containerColor = Color.White),
@@ -2567,11 +2855,21 @@ private fun HistoryEntryCard(entry: VerificationHistoryEntry) {
                 color = Color(0xFF555555)
             )
             if (entry.flashEnabled) {
+                val modeText = if (entry.flashMode.isNotBlank()) " (${entry.flashMode})" else ""
                 Text(
-                    text = "Flash RGB: ${entry.flashStepsPassed}/${entry.flashTotalSteps} warna • ${if (entry.flashPassed) "Lulus" else "Gagal"} (skor ${FaceMath.formatOneDecimal(entry.flashAvgScore)})",
+                    text = "Flash RGB$modeText: ${entry.flashStepsPassed}/${entry.flashTotalSteps} warna • ${if (entry.flashPassed) "Lulus" else "Gagal"} (skor ${FaceMath.formatOneDecimal(entry.flashAvgScore)})",
                     fontSize = 11.sp,
                     color = if (entry.flashPassed) AuroraGreen else Color(0xFFD32F2F)
                 )
+                if (entry.flashOrder.isNotBlank()) {
+                    Text(
+                        text = "Urutan: ${entry.flashOrder.replace(">", " → ")}",
+                        fontSize = 10.5.sp,
+                        color = Color(0xFF777777),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
             Text(
                 text = "Aksi ${entry.actionsPassed}/${entry.actionsTotal}: ${entry.actionsSummary}",
@@ -2580,6 +2878,38 @@ private fun HistoryEntryCard(entry: VerificationHistoryEntry) {
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis
             )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (entry.videoClips.isNotEmpty()) {
+                    PlayClipButton(
+                        label = "▶ Putar Video (${entry.videoClips.size})",
+                        onClick = onPlayVideos
+                    )
+                } else {
+                    Text(
+                        text = "Tanpa video",
+                        fontSize = 10.5.sp,
+                        color = Color(0xFF999999)
+                    )
+                }
+
+                Text(
+                    text = "Hapus",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFFD32F2F),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onDelete)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
         }
     }
 }
