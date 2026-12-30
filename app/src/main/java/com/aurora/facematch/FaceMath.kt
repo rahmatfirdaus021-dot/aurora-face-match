@@ -37,6 +37,11 @@ enum class ChallengeMode(val label: String) {
     CUSTOM("Pilih Aksi")
 }
 
+enum class FlashMode(val label: String) {
+    RANDOM("Acak"),
+    AUTO("Otomatis")
+}
+
 enum class LivenessAction(
     val title: String,
     val instruction: String
@@ -108,17 +113,22 @@ object FaceMath {
         dr: Int,
         dg: Int,
         db: Int,
-        profile: LightProfile
+        profile: LightProfile,
+        dy: Float = 0.299f * dr + 0.587f * dg + 0.114f * db
     ): FlashStepRecord {
+        val isWhite = label.equals("putih", ignoreCase = true)
         val (channel, score) = when (label.lowercase()) {
             "merah" -> "R" to (dr - 0.5f * (dg + db))
-            "lime" -> "R+G" to (0.5f * (dr + dg) - db)
+            "kuning" -> "R+G" to (0.5f * (dr + dg) - db)
             "hijau" -> "G" to (dg - 0.5f * (dr + db))
             "biru" -> "B" to (db - 0.5f * (dr + dg))
+            "putih" -> "Y" to dy
             else -> "?" to 0f
         }
         val passed = score >= profile.chromaThresh
         val note = when {
+            isWhite && passed -> "Kecerahan naik"
+            isWhite && score > 0f -> "Kecerahan lemah"
             passed -> "Respons sesuai"
             score > 0f -> "Pantulan lemah"
             else -> "Tidak sesuai"
@@ -139,7 +149,7 @@ object FaceMath {
     fun evaluateFlashVerdict(
         records: List<FlashStepRecord>,
         profile: LightProfile,
-        expectedTotal: Int = 4
+        expectedTotal: Int = 5
     ): FlashAntiSpoofVerdict {
         val passedSteps = records.count { it.passed }
         val avgScore = if (records.isNotEmpty()) {
