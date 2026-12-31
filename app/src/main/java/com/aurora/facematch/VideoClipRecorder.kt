@@ -7,6 +7,14 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.opengl.EGL14
+import android.opengl.EGLConfig
+import android.opengl.EGLContext
+import android.opengl.EGLDisplay
+import android.opengl.EGLExt
+import android.opengl.EGLSurface
+import android.opengl.GLES20
+import android.opengl.GLUtils
 import android.os.Build
 import android.os.Environment
 import android.os.SystemClock
@@ -15,10 +23,55 @@ import android.util.Log
 import java.io.File
 import java.io.FileInputStream
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+
+enum class VideoQuality(
+    val label: String,
+    val shortLabel: String,
+    val maxDim: Int,
+    val fps: Int,
+    val bitRate: Int,
+    val analysisWidth: Int,
+    val analysisHeight: Int
+) {
+    SD_480P(
+        label = "480p",
+        shortLabel = "480p",
+        maxDim = 640,
+        fps = 24,
+        bitRate = 1_500_000,
+        analysisWidth = 640,
+        analysisHeight = 480
+    ),
+    HD_720P(
+        label = "720p (HD)",
+        shortLabel = "720p",
+        maxDim = 1280,
+        fps = 24,
+        bitRate = 3_500_000,
+        analysisWidth = 1280,
+        analysisHeight = 720
+    ),
+    FHD_1080P(
+        label = "1080p (Full HD)",
+        shortLabel = "1080p",
+        maxDim = 1920,
+        fps = 30,
+        bitRate = 6_000_000,
+        analysisWidth = 1920,
+        analysisHeight = 1080
+    );
+
+    companion object {
+        fun fromName(name: String?): VideoQuality =
+            entries.firstOrNull { it.name == name } ?: HD_720P
+    }
+}
 
 data class RecordedClipMeta(
     val id: String,
@@ -31,18 +84,25 @@ data class RecordedClipMeta(
 )
 
 /**
- * Merekam klip video MP4 (H.264, tanpa suara & tanpa teks overlay) langsung dari
+ * Merekam klip video MP4 (H.264, polos tanpa suara & tanpa teks overlay) langsung dari
  * bitmap upright+mirror hasil ImageAnalysis sehingga aman dari konflik UseCase CameraX.
+ *
+ * Menggunakan MediaCodec Input Surface (EGL14 + GLES20 + eglPresentationTimeANDROID) agar
+ * encoding 720p/1080p tetap mulus tanpa loop piksel CPU, dengan fallback otomatis ke buffer YUV.
  */
 class VideoClipSessionRecorder(
     context: Context,
-    val sessionId: Long
+    val sessionId: Long,
+    val quality: VideoQuality = VideoQuality.HD_720P
 ) {
     private val appContext = context.applicationContext
     private val pendingDir = File(appContext.cacheDir, "aurora_pending/$sessionId")
     private val executor = Executors.newSingleThreadExecutor()
     private val lastOfferedMs = AtomicLong(0L)
     private val pendingFrames = AtomicInteger(0)
+    private val clipTokenGen = AtomicLong(0L)
+    private val activeClipToken = AtomicLong(0L)
+    private val minFrameIntervalMs = (1000L / quality.fps - 5L).coerceAtLeast(20L)
 
     private var activeEncoder: ActiveClipEncoder? = null
     private val completedClips = mutableListOf<RecordedClipMeta>()
@@ -62,18 +122,23 @@ class VideoClipSessionRecorder(
         actionIndex: Int = -1
     ) {
         if (closed) return
+        val token = clipTokenGen.incrementAndGet()
+        activeClipToken.set(token)
         lastOfferedMs.set(0L)
         executor.execute {
             if (closed) return@execute
             finishActiveLocked()
+            if (activeClipToken.get() != token) return@execute
             val outFile = File(pendingDir, "$id.mp4")
             if (outFile.exists()) outFile.delete()
             activeEncoder = ActiveClipEncoder(
+                clipToken = token,
                 id = id,
                 label = label,
                 kind = kind,
                 actionName = actionName,
                 actionIndex = actionIndex,
+                quality = quality,
                 outputFile = outFile
             )
         }
@@ -81,17 +146,19 @@ class VideoClipSessionRecorder(
 
     fun offerFrame(source: Bitmap, timestampMs: Long = SystemClock.uptimeMillis()) {
         if (closed) return
+        val token = activeClipToken.get()
+        if (token == 0L) return
+
         val prev = lastOfferedMs.get()
-        // ~12 fps agar ukuran file kecil & RAM ringan
-        if (prev > 0L && timestampMs - prev < 80L) return
+        if (prev > 0L && timestampMs - prev < minFrameIntervalMs) return
         if (pendingFrames.get() >= MAX_QUEUED_FRAMES) return
         if (!lastOfferedMs.compareAndSet(prev, timestampMs)) return
 
-        val scaled = runCatching { scaleForEncoding(source, MAX_DIM) }.getOrNull() ?: return
+        val scaled = runCatching { scaleForEncoding(source, quality.maxDim) }.getOrNull() ?: return
         pendingFrames.incrementAndGet()
         executor.execute {
             try {
-                if (!closed) {
+                if (!closed && activeClipToken.get() == token && activeEncoder?.clipToken == token) {
                     activeEncoder?.encodeFrame(scaled, timestampMs)
                 }
             } catch (t: Throwable) {
@@ -107,6 +174,9 @@ class VideoClipSessionRecorder(
 
     fun endCurrentClip() {
         if (closed) return
+        // Langsung nonaktifkan token secara sinkron agar frame berikutnya tidak ikut masuk klip lama
+        activeClipToken.set(0L)
+        lastOfferedMs.set(0L)
         executor.execute {
             finishActiveLocked()
         }
@@ -120,12 +190,13 @@ class VideoClipSessionRecorder(
     fun commitToPermanent(): List<RecordedClipMeta> {
         if (closed) return emptyList()
         closed = true
+        activeClipToken.set(0L)
         val targetDir = VideoClipStore.sessionDir(appContext, sessionId)
         val result = mutableListOf<RecordedClipMeta>()
         runCatching {
             executor.execute { finishActiveLocked() }
             executor.shutdown()
-            executor.awaitTermination(15L, TimeUnit.SECONDS)
+            executor.awaitTermination(20L, TimeUnit.SECONDS)
 
             if (completedClips.isNotEmpty()) {
                 targetDir.mkdirs()
@@ -157,6 +228,7 @@ class VideoClipSessionRecorder(
     fun discard() {
         if (closed) return
         closed = true
+        activeClipToken.set(0L)
         executor.execute {
             activeEncoder?.abort()
             activeEncoder = null
@@ -183,15 +255,21 @@ class VideoClipSessionRecorder(
     }
 
     private class ActiveClipEncoder(
+        val clipToken: Long,
         private val id: String,
         private val label: String,
         private val kind: String,
         private val actionName: String,
         private val actionIndex: Int,
+        private val quality: VideoQuality,
         val outputFile: File
     ) {
+        private val defaultFrameUs = (1_000_000L / quality.fps).coerceAtLeast(16_667L)
+
         private var codec: MediaCodec? = null
         private var muxer: MediaMuxer? = null
+        private var inputSurface: EglBitmapSurface? = null
+        private var useSurface = false
         private var trackIndex = -1
         private var muxerStarted = false
         private var width = 0
@@ -219,14 +297,35 @@ class VideoClipSessionRecorder(
             }
             try {
                 val rawPtsUs = ((tsMs - startTsMs).coerceAtLeast(0L)) * 1000L
-                val ptsUs = if (rawPtsUs <= lastPtsUs) lastPtsUs + DEFAULT_FRAME_US else rawPtsUs
+                val ptsUs = if (rawPtsUs <= lastPtsUs) lastPtsUs + defaultFrameUs else rawPtsUs
                 lastPtsUs = ptsUs
-                queueBitmap(c, frame, ptsUs)
-                drainEncoder(c, endOfStream = false)
-                frameCount++
 
-                lastBitmapCopy?.recycle()
-                lastBitmapCopy = frame.copy(Bitmap.Config.ARGB_8888, false)
+                val surface = inputSurface
+                if (useSurface && surface != null) {
+                    drainEncoder(c, endOfStream = false)
+                    surface.drawBitmap(frame, ptsUs * 1000L)
+                    drainEncoder(c, endOfStream = false)
+                    frameCount++
+                } else {
+                    queueBitmapYuv(c, frame, ptsUs)
+                    drainEncoder(c, endOfStream = false)
+                    frameCount++
+                    lastBitmapCopy?.recycle()
+                    lastBitmapCopy = frame.copy(Bitmap.Config.ARGB_8888, false)
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Gagal encode frame ($id, surface=$useSurface): ${t.message}")
+                if (useSurface && frameCount == 0) {
+                    // Coba fallback ke YUV jika encoder Surface gagal di frame pertama
+                    releaseResources()
+                    startTsMs = tsMs
+                    lastPtsUs = -1L
+                    if (initBufferEncoder(bitmap.width, bitmap.height, tsMs)) {
+                        encodeFrame(bitmap, tsMs)
+                        return
+                    }
+                }
+                failed = true
             } finally {
                 if (frame !== bitmap && !frame.isRecycled) {
                     frame.recycle()
@@ -242,23 +341,38 @@ class VideoClipSessionRecorder(
             }
             return try {
                 // Pastikan durasi MP4 valid bila aksi berlangsung sangat singkat
-                val last = lastBitmapCopy
-                if (frameCount == 1 && last != null) {
+                if (frameCount == 1) {
                     val extraPtsUs = lastPtsUs + 220_000L
                     lastPtsUs = extraPtsUs
-                    queueBitmap(c, last, extraPtsUs)
-                    drainEncoder(c, endOfStream = false)
-                    frameCount++
+                    val surface = inputSurface
+                    if (useSurface && surface != null) {
+                        drainEncoder(c, endOfStream = false)
+                        surface.redrawLast(extraPtsUs * 1000L)
+                        drainEncoder(c, endOfStream = false)
+                        frameCount++
+                    } else {
+                        val last = lastBitmapCopy
+                        if (last != null && !last.isRecycled) {
+                            queueBitmapYuv(c, last, extraPtsUs)
+                            drainEncoder(c, endOfStream = false)
+                            frameCount++
+                        }
+                    }
                 }
-                val eosIdx = c.dequeueInputBuffer(TIMEOUT_US)
-                if (eosIdx >= 0) {
-                    c.queueInputBuffer(
-                        eosIdx,
-                        0,
-                        0,
-                        lastPtsUs + DEFAULT_FRAME_US,
-                        MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                    )
+
+                if (useSurface) {
+                    c.signalEndOfInputStream()
+                } else {
+                    val eosIdx = c.dequeueInputBuffer(TIMEOUT_US)
+                    if (eosIdx >= 0) {
+                        c.queueInputBuffer(
+                            eosIdx,
+                            0,
+                            0,
+                            lastPtsUs + defaultFrameUs,
+                            MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                        )
+                    }
                 }
                 drainEncoder(c, endOfStream = true)
                 releaseResources()
@@ -289,18 +403,79 @@ class VideoClipSessionRecorder(
         }
 
         private fun initEncoder(srcW: Int, srcH: Int, tsMs: Long): Boolean {
+            if (initSurfaceEncoder(srcW, srcH, tsMs)) {
+                Log.i(TAG, "Clip $id memakai Surface EGL ${width}x${height} @ ${quality.fps}fps")
+                return true
+            }
+            Log.i(TAG, "Clip $id fallback ke buffer YUV")
+            return initBufferEncoder(srcW, srcH, tsMs)
+        }
+
+        private fun initSurfaceEncoder(srcW: Int, srcH: Int, tsMs: Long): Boolean {
             return runCatching {
-                width = (srcW and 1.inv()).coerceAtLeast(16)
-                height = (srcH and 1.inv()).coerceAtLeast(16)
+                val alignedW = (srcW and 1.inv()).coerceAtLeast(16)
+                val alignedH = (srcH and 1.inv()).coerceAtLeast(16)
+                width = alignedW
+                height = alignedH
                 startTsMs = tsMs
+
+                val format = MediaFormat.createVideoFormat(MIME_TYPE, width, height).apply {
+                    setInteger(
+                        MediaFormat.KEY_COLOR_FORMAT,
+                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+                    )
+                    setInteger(MediaFormat.KEY_BIT_RATE, quality.bitRate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, quality.fps)
+                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                        setInteger(
+                            MediaFormat.KEY_BITRATE_MODE,
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                        )
+                    }
+                }
+
+                val enc = MediaCodec.createEncoderByType(MIME_TYPE)
+                enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                val codecSurface = enc.createInputSurface()
+                val eglSurface = EglBitmapSurface(codecSurface, width, height)
+                enc.start()
+
+                val mx = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                codec = enc
+                muxer = mx
+                inputSurface = eglSurface
+                useSurface = true
+                true
+            }.onFailure { err ->
+                Log.w(TAG, "Gagal init MediaCodec Surface: ${err.message}")
+                releaseResources()
+            }.getOrDefault(false)
+        }
+
+        private fun initBufferEncoder(srcW: Int, srcH: Int, tsMs: Long): Boolean {
+            return runCatching {
+                // Jika perangkat tidak mendukung Surface, batasi sisi terpanjang 960px agar CPU YUV tidak macet
+                val maxFallbackDim = quality.maxDim.coerceAtMost(960)
+                val longest = maxOf(srcW, srcH)
+                val scale = if (longest > maxFallbackDim) maxFallbackDim.toFloat() / longest else 1f
+                width = ((srcW * scale).toInt() and 1.inv()).coerceAtLeast(16)
+                height = ((srcH * scale).toInt() and 1.inv()).coerceAtLeast(16)
+                startTsMs = tsMs
+
+                val fallbackBitRate = if (maxFallbackDim < quality.maxDim) {
+                    (quality.bitRate * 0.65f).toInt().coerceAtLeast(1_200_000)
+                } else {
+                    quality.bitRate
+                }
 
                 val format = MediaFormat.createVideoFormat(MIME_TYPE, width, height).apply {
                     setInteger(
                         MediaFormat.KEY_COLOR_FORMAT,
                         MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
                     )
-                    setInteger(MediaFormat.KEY_BIT_RATE, BIT_RATE)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
+                    setInteger(MediaFormat.KEY_BIT_RATE, fallbackBitRate)
+                    setInteger(MediaFormat.KEY_FRAME_RATE, quality.fps)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 }
 
@@ -311,15 +486,17 @@ class VideoClipSessionRecorder(
                 val mx = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                 codec = enc
                 muxer = mx
+                inputSurface = null
+                useSurface = false
                 pixelBuffer = IntArray(width * height)
                 true
             }.onFailure { err ->
-                Log.w(TAG, "Gagal init MediaCodec: ${err.message}")
+                Log.w(TAG, "Gagal init MediaCodec YUV: ${err.message}")
                 releaseResources()
             }.getOrDefault(false)
         }
 
-        private fun queueBitmap(enc: MediaCodec, bmp: Bitmap, ptsUs: Long) {
+        private fun queueBitmapYuv(enc: MediaCodec, bmp: Bitmap, ptsUs: Long) {
             val inIdx = enc.dequeueInputBuffer(TIMEOUT_US)
             if (inIdx < 0) return
 
@@ -354,7 +531,7 @@ class VideoClipSessionRecorder(
                     outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                         if (!endOfStream) break
                         retries++
-                        if (retries > 25) break
+                        if (retries > 60) break
                     }
 
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
@@ -391,6 +568,8 @@ class VideoClipSessionRecorder(
         private fun releaseResources() {
             lastBitmapCopy?.recycle()
             lastBitmapCopy = null
+            runCatching { inputSurface?.release() }
+            inputSurface = null
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
             codec = null
@@ -399,19 +578,260 @@ class VideoClipSessionRecorder(
             }
             runCatching { muxer?.release() }
             muxer = null
+            muxerStarted = false
+            useSurface = false
             pixelBuffer = null
+        }
+    }
+
+    /**
+     * Pipeline OpenGL ES 2.0 + EGL14 ringan untuk menggambar Bitmap kamera langsung ke
+     * input Surface MediaCodec dengan presentation timestamp presisi (eglPresentationTimeANDROID).
+     */
+    private class EglBitmapSurface(
+        private val surface: android.view.Surface,
+        private val width: Int,
+        private val height: Int
+    ) {
+        private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+        private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+        private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+        private var program = 0
+        private var textureId = 0
+        private var posHandle = -1
+        private var texHandle = -1
+        private var samplerHandle = -1
+
+        private val vertexBuffer: FloatBuffer = ByteBuffer
+            .allocateDirect(QUAD_VERTICES.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(QUAD_VERTICES)
+                position(0)
+            }
+
+        private val texCoordBuffer: FloatBuffer = ByteBuffer
+            .allocateDirect(QUAD_TEX_COORDS.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(QUAD_TEX_COORDS)
+                position(0)
+            }
+
+        init {
+            try {
+                setupEgl()
+                setupGl()
+            } catch (t: Throwable) {
+                release()
+                throw t
+            }
+        }
+
+        private fun setupEgl() {
+            eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
+            check(eglDisplay != EGL14.EGL_NO_DISPLAY) { "eglGetDisplay gagal" }
+
+            val version = IntArray(2)
+            check(EGL14.eglInitialize(eglDisplay, version, 0, version, 1)) {
+                "eglInitialize gagal"
+            }
+
+            val attribList = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE
+            )
+            val configs = arrayOfNulls<EGLConfig>(1)
+            val numConfigs = IntArray(1)
+            check(EGL14.eglChooseConfig(eglDisplay, attribList, 0, configs, 0, 1, numConfigs, 0) && numConfigs[0] > 0) {
+                "eglChooseConfig gagal"
+            }
+            val config = configs[0] ?: error("EGLConfig null")
+
+            val ctxAttribs = intArrayOf(EGL14.EGL_CONTEXT_CLIENT_VERSION, 2, EGL14.EGL_NONE)
+            eglContext = EGL14.eglCreateContext(eglDisplay, config, EGL14.EGL_NO_CONTEXT, ctxAttribs, 0)
+            check(eglContext != EGL14.EGL_NO_CONTEXT) { "eglCreateContext gagal" }
+
+            val surfAttribs = intArrayOf(EGL14.EGL_NONE)
+            eglSurface = EGL14.eglCreateWindowSurface(eglDisplay, config, surface, surfAttribs, 0)
+            check(eglSurface != EGL14.EGL_NO_SURFACE) { "eglCreateWindowSurface gagal" }
+
+            check(EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                "eglMakeCurrent gagal"
+            }
+        }
+
+        private fun setupGl() {
+            val vs = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
+            val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+            program = GLES20.glCreateProgram()
+            check(program != 0) { "glCreateProgram gagal" }
+            GLES20.glAttachShader(program, vs)
+            GLES20.glAttachShader(program, fs)
+            GLES20.glLinkProgram(program)
+            val linkStatus = IntArray(1)
+            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+            GLES20.glDeleteShader(vs)
+            GLES20.glDeleteShader(fs)
+            check(linkStatus[0] == GLES20.GL_TRUE) {
+                "glLinkProgram gagal: ${GLES20.glGetProgramInfoLog(program)}"
+            }
+
+            posHandle = GLES20.glGetAttribLocation(program, "aPosition")
+            texHandle = GLES20.glGetAttribLocation(program, "aTexCoord")
+            samplerHandle = GLES20.glGetUniformLocation(program, "uTexture")
+
+            val texIds = IntArray(1)
+            GLES20.glGenTextures(1, texIds, 0)
+            textureId = texIds[0]
+            check(textureId != 0) { "glGenTextures gagal" }
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        }
+
+        fun drawBitmap(bitmap: Bitmap, ptsNs: Long) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+            GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+            drawCurrentTexture(ptsNs)
+        }
+
+        fun redrawLast(ptsNs: Long) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+            drawCurrentTexture(ptsNs)
+        }
+
+        private fun drawCurrentTexture(ptsNs: Long) {
+            GLES20.glViewport(0, 0, width, height)
+            GLES20.glClearColor(0f, 0f, 0f, 1f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+            GLES20.glUseProgram(program)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
+            GLES20.glUniform1i(samplerHandle, 0)
+
+            vertexBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(posHandle)
+            GLES20.glVertexAttribPointer(posHandle, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+            texCoordBuffer.position(0)
+            GLES20.glEnableVertexAttribArray(texHandle)
+            GLES20.glVertexAttribPointer(texHandle, 2, GLES20.GL_FLOAT, false, 0, texCoordBuffer)
+
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+            GLES20.glDisableVertexAttribArray(posHandle)
+            GLES20.glDisableVertexAttribArray(texHandle)
+
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, ptsNs)
+            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        }
+
+        fun release() {
+            if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
+                runCatching {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay,
+                        eglSurface,
+                        eglSurface,
+                        eglContext
+                    )
+                    if (textureId != 0) {
+                        GLES20.glDeleteTextures(1, intArrayOf(textureId), 0)
+                        textureId = 0
+                    }
+                    if (program != 0) {
+                        GLES20.glDeleteProgram(program)
+                        program = 0
+                    }
+                }
+                runCatching {
+                    EGL14.eglMakeCurrent(
+                        eglDisplay,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_SURFACE,
+                        EGL14.EGL_NO_CONTEXT
+                    )
+                }
+                if (eglSurface != EGL14.EGL_NO_SURFACE) {
+                    runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
+                    eglSurface = EGL14.EGL_NO_SURFACE
+                }
+                if (eglContext != EGL14.EGL_NO_CONTEXT) {
+                    runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
+                    eglContext = EGL14.EGL_NO_CONTEXT
+                }
+                runCatching { EGL14.eglReleaseThread() }
+                eglDisplay = EGL14.EGL_NO_DISPLAY
+            }
+            runCatching { surface.release() }
+        }
+
+        private fun compileShader(type: Int, src: String): Int {
+            val shader = GLES20.glCreateShader(type)
+            check(shader != 0) { "glCreateShader gagal" }
+            GLES20.glShaderSource(shader, src)
+            GLES20.glCompileShader(shader)
+            val compiled = IntArray(1)
+            GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+            check(compiled[0] == GLES20.GL_TRUE) {
+                val info = GLES20.glGetShaderInfoLog(shader)
+                GLES20.glDeleteShader(shader)
+                "Shader compile gagal: $info"
+            }
+            return shader
+        }
+
+        companion object {
+            private const val EGL_RECORDABLE_ANDROID = 0x3142
+            private val QUAD_VERTICES = floatArrayOf(
+                -1f, -1f,
+                1f, -1f,
+                -1f, 1f,
+                1f, 1f
+            )
+            // Bitmap Android berorigin kiri-atas, sedangkan tekstur OpenGL kiri-bawah
+            private val QUAD_TEX_COORDS = floatArrayOf(
+                0f, 1f,
+                1f, 1f,
+                0f, 0f,
+                1f, 0f
+            )
+            private const val VERTEX_SHADER = """
+                attribute vec4 aPosition;
+                attribute vec2 aTexCoord;
+                varying vec2 vTexCoord;
+                void main() {
+                    gl_Position = aPosition;
+                    vTexCoord = aTexCoord;
+                }
+            """
+            private const val FRAGMENT_SHADER = """
+                precision mediump float;
+                varying vec2 vTexCoord;
+                uniform sampler2D uTexture;
+                void main() {
+                    gl_FragColor = texture2D(uTexture, vTexCoord);
+                }
+            """
         }
     }
 
     companion object {
         private const val TAG = "VideoClipRecorder"
         private const val MIME_TYPE = MediaFormat.MIMETYPE_VIDEO_AVC
-        private const val MAX_DIM = 480
-        private const val FRAME_RATE = 12
-        private const val BIT_RATE = 900_000
-        private const val DEFAULT_FRAME_US = 83_333L
         private const val TIMEOUT_US = 10_000L
-        private const val MAX_QUEUED_FRAMES = 5
+        private const val MAX_QUEUED_FRAMES = 6
 
         private fun scaleForEncoding(src: Bitmap, maxDim: Int): Bitmap {
             val w = src.width
