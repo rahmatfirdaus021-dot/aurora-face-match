@@ -158,7 +158,7 @@ class VideoClipSessionRecorder(
         pendingFrames.incrementAndGet()
         executor.execute {
             try {
-                if (!closed && activeClipToken.get() == token && activeEncoder?.clipToken == token) {
+                if (activeEncoder?.clipToken == token) {
                     activeEncoder?.encodeFrame(scaled, timestampMs)
                 }
             } catch (t: Throwable) {
@@ -375,8 +375,10 @@ class VideoClipSessionRecorder(
                     }
                 }
                 drainEncoder(c, endOfStream = true)
+                val hadMuxerStarted = muxerStarted
                 releaseResources()
-                if (outputFile.exists() && outputFile.length() > 0L && muxerStarted) {
+                val fileLen = if (outputFile.exists()) outputFile.length() else 0L
+                if (fileLen > 0L && hadMuxerStarted) {
                     RecordedClipMeta(
                         id = id,
                         label = label,
@@ -387,6 +389,7 @@ class VideoClipSessionRecorder(
                         frameCount = frameCount
                     )
                 } else {
+                    Log.w(TAG, "Clip $id dibuang (frames=$frameCount, muxerStarted=$hadMuxerStarted, size=$fileLen)")
                     null
                 }
             } catch (t: Throwable) {
@@ -459,8 +462,8 @@ class VideoClipSessionRecorder(
                 val maxFallbackDim = quality.maxDim.coerceAtMost(960)
                 val longest = maxOf(srcW, srcH)
                 val scale = if (longest > maxFallbackDim) maxFallbackDim.toFloat() / longest else 1f
-                width = ((srcW * scale).toInt() and 1.inv()).coerceAtLeast(16)
-                height = ((srcH * scale).toInt() and 1.inv()).coerceAtLeast(16)
+                width = ((srcW * scale).toInt() and 15.inv()).coerceAtLeast(16)
+                height = ((srcH * scale).toInt() and 15.inv()).coerceAtLeast(16)
                 startTsMs = tsMs
 
                 val fallbackBitRate = if (maxFallbackDim < quality.maxDim) {
@@ -578,6 +581,7 @@ class VideoClipSessionRecorder(
             }
             runCatching { muxer?.release() }
             muxer = null
+            trackIndex = -1
             muxerStarted = false
             useSurface = false
             pixelBuffer = null
