@@ -94,14 +94,19 @@ internal fun VideoClipPlayerDialog(
         mutableIntStateOf(initialIndex.coerceIn(0, clips.lastIndex))
     }
     val clip = clips[currentIndex]
-    val fileExists = remember(clip.filePath) {
+    val fileMeta = remember(clip.filePath) {
         val f = File(clip.filePath)
-        f.exists() && f.length() > 0L
+        val exists = f.exists() && f.length() > 0L
+        exists to if (exists) f.length() else 0L
     }
+    val fileExists = fileMeta.first
+    val fileSizeBytes = fileMeta.second
 
     var isPlaying by remember(clip.filePath) { mutableStateOf(true) }
     var durationMs by remember(clip.filePath) { mutableIntStateOf(0) }
     var positionMs by remember(clip.filePath) { mutableIntStateOf(0) }
+    var videoWidth by remember(clip.filePath) { mutableIntStateOf(0) }
+    var videoHeight by remember(clip.filePath) { mutableIntStateOf(0) }
     var isScrubbing by remember(clip.filePath) { mutableStateOf(false) }
     var scrubValue by remember(clip.filePath) { mutableFloatStateOf(0f) }
     var videoAspect by remember(clip.filePath) { mutableFloatStateOf(3f / 4f) }
@@ -173,6 +178,19 @@ internal fun VideoClipPlayerDialog(
                                 color = Color(0xFF777777)
                             )
                         }
+                        if (fileExists && (videoWidth > 0 || fileSizeBytes > 0L)) {
+                            val parts = buildList {
+                                if (videoWidth > 0 && videoHeight > 0) add("${videoWidth}×${videoHeight}")
+                                if (fileSizeBytes > 0L) add(formatFileSize(fileSizeBytes))
+                            }
+                            Text(
+                                text = parts.joinToString(" • "),
+                                fontSize = 11.sp,
+                                color = Color(0xFF888888),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                     Spacer(Modifier.width(8.dp))
                     Box(
@@ -205,6 +223,8 @@ internal fun VideoClipPlayerDialog(
                                         setOnPreparedListener { mp ->
                                             mp.isLooping = true
                                             if (mp.videoWidth > 0 && mp.videoHeight > 0) {
+                                                videoWidth = mp.videoWidth
+                                                videoHeight = mp.videoHeight
                                                 videoAspect = (mp.videoWidth.toFloat() / mp.videoHeight.toFloat())
                                                     .coerceIn(0.5f, 1.8f)
                                             }
@@ -405,4 +425,15 @@ private fun formatVideoSec(ms: Int): String {
     val m = totalSec / 60
     val s = totalSec % 60
     return "$m:${s.toString().padStart(2, '0')}"
+}
+
+private fun formatFileSize(bytes: Long): String {
+    return when {
+        bytes >= 1_048_576L -> {
+            val mb = bytes.toDouble() / 1_048_576.0
+            String.format("%.1f MB", mb).replace('.', ',')
+        }
+        bytes >= 1024L -> "${bytes / 1024L} KB"
+        else -> "$bytes B"
+    }
 }
